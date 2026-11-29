@@ -27,7 +27,7 @@ import win32process
 import webview
 from webview.dom import DOMEventHandler
 
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.5.1"
 
 # ==========================================
 # 1. PORTABLE FOLDER PATHS (Works for .py and .exe)
@@ -53,8 +53,13 @@ APP_ICON_ICO = _resource_path("chronoplay.ico")
 APP_ICON_PNG = _resource_path("chronoplay.png")
 
 PORT = 8765
-POLL_INTERVAL = 2
+POLL_INTERVAL = 2.5
 PAUSE_WHEN_ALT_TABBED = True
+
+_state_rev = 1
+_cached_data = None
+_data_mtime = -1.0
+_exe_exists_cache = {}
 
 DEFAULT_EXECUTABLES = {
     "eldenring.exe": {"title": "Elden Ring", "launchPath": ""},
@@ -119,6 +124,14 @@ def save_executables(exe_map):
 GAME_EXECUTABLES = load_executables()
 
 def load_data():
+    global _cached_data, _data_mtime
+    if os.path.exists(DATA_FILE):
+        try:
+            mtime = os.path.getmtime(DATA_FILE)
+            if _cached_data is not None and mtime == _data_mtime:
+                return _cached_data
+        except Exception:
+            pass
     default_settings = {
         "accentColor": "",
         "customBg": "",
@@ -137,6 +150,8 @@ def load_data():
         "defaultLaunchArgs": "",
         "runOnStartup": False,
         "minimizeToTray": False,
+        "performanceMode": True,
+        "autoMinimizeOnLaunch": False,
     }
     default_struct = {
         "games": [],
@@ -171,14 +186,28 @@ def load_data():
                     g.setdefault("notes", "")
                     g.setdefault("achievements", [])
                     g.setdefault("addedAt", "")
+                _cached_data = loaded
+                try:
+                    _data_mtime = os.path.getmtime(DATA_FILE)
+                except Exception:
+                    pass
                 return loaded
         except Exception:
             pass
+    _cached_data = default_struct
     return default_struct
 
 def save_data(data):
+    global _cached_data, _data_mtime, _state_rev
     with open(DATA_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
+    _cached_data = data
+    _state_rev += 1
+    _exe_exists_cache.clear()
+    try:
+        _data_mtime = os.path.getmtime(DATA_FILE)
+    except Exception:
+        pass
 
 def _url_exists(url, timeout=2.5):
     if not url:
@@ -757,31 +786,65 @@ def get_foreground_exe():
         pass
     return None
 
-def find_running_game(data=None):
+def find_running_game(data=None, cached_pid=None, cached_exe=None):
+    # Ultra-fast path: if we already know the active game PID, check only that PID
+    if cached_pid and cached_exe:
+        try:
+            p = psutil.Process(cached_pid)
+            if p.is_running() and (p.name() or "").lower() == cached_exe:
+                matched_id = None
+                matched_title = None
+                matched_lp = ""
+                if data:
+                    for g in data.get("games", []):
+                        if (g.get("exeName") or "").lower() == cached_exe:
+                            matched_id = g["id"]
+                            matched_title = g["title"]
+                            matched_lp = g.get("launchPath", "")
+                            break
+                if matched_title:
+                    return cached_exe, matched_title, matched_lp, matched_id, cached_pid
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
     path_lookup = {}
+    known_exes = set(GAME_EXECUTABLES.keys())
     if data:
         for g in data.get("games", []):
+            ex = (g.get("exeName") or "").strip().lower()
+            if ex:
+                known_exes.add(ex)
             lp = g.get("launchPath", "")
             if lp and "://" not in lp:
                 path_lookup[_norm_path(lp)] = g
 
+    if not known_exes:
+        return None, None, "", None, None
+
     fallback = None
-    for proc in psutil.process_iter(["name", "exe"]):
+    # Iterate only pid + name first (no OpenProcess on unrelated processes)
+    for proc in psutil.process_iter(["pid", "name"]):
         try:
             exe = (proc.info["name"] or "").lower()
-            full_path = proc.info.get("exe") or ""
+            if exe not in known_exes:
+                continue
+            pid = proc.info["pid"]
+            try:
+                full_path = proc.exe() or ""
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                full_path = ""
             if full_path and _norm_path(full_path) in path_lookup:
                 g = path_lookup[_norm_path(full_path)]
-                return exe, g["title"], g["launchPath"], g["id"]
+                return exe, g["title"], g["launchPath"], g["id"], pid
             if fallback is None and exe in GAME_EXECUTABLES:
                 entry = GAME_EXECUTABLES[exe]
                 if full_path and os.path.exists(full_path) and not entry.get("launchPath"):
                     entry["launchPath"] = full_path
                     save_executables(GAME_EXECUTABLES)
-                fallback = (exe, entry["title"], entry.get("launchPath", full_path), None)
+                fallback = (exe, entry["title"], entry.get("launchPath", full_path), None, pid)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
-    return fallback if fallback else (None, None, "", None)
+    return fallback if fallback else (None, None, "", None, None)
 
 def parse_launch_args(args_str):
     if not args_str or not args_str.strip():
@@ -814,19 +877,32 @@ def launch_game_target(target_path, launch_args=""):
     except Exception as e:
         return False, str(e)
 
+def _cached_path_exists(lp):
+    if not lp or "://" in lp:
+        return True
+    now = time.time()
+    cached = _exe_exists_cache.get(lp)
+    if cached and (now - cached[1]) < 15.0:
+        return cached[0]
+    ok = os.path.exists(lp)
+    _exe_exists_cache[lp] = (ok, now)
+    return ok
+
 def build_state_payload(data):
     out_data = dict(data)
     enriched_games = []
     for g in data.get("games", []):
         gc = dict(g)
         lp = gc.get("launchPath", "")
-        gc["exeMissing"] = bool(lp and "://" not in lp and not os.path.exists(lp))
+        gc["exeMissing"] = bool(lp and "://" not in lp and not _cached_path_exists(lp))
         enriched_games.append(gc)
     out_data["games"] = enriched_games
-    return {"data": out_data, "live": live_status}
+    return {"data": out_data, "live": live_status, "rev": _state_rev}
 
 def tracker_loop():
+    global _state_rev
     active_exe = None
+    active_pid = None
     active_game = None
     session_start_iso = None
     accumulated_seconds = 0.0
@@ -843,30 +919,50 @@ def tracker_loop():
             settings = data.get("settings") or {}
             tracking_on = settings.get("trackingEnabled", True)
             min_secs = max(1, int(settings.get("minSessionSeconds", 5)))
-            running_exe, running_name, detected_path, matched_id = find_running_game(data) if tracking_on else (None, None, "", None)
-            fg_exe = get_foreground_exe()
+            running_exe, running_name, detected_path, matched_id, running_pid = (
+                find_running_game(data, cached_pid=active_pid, cached_exe=active_exe)
+                if tracking_on else (None, None, "", None, None)
+            )
+            fg_exe = get_foreground_exe() if running_exe else ""
             pause_setting = live_status["pauseOnBlur"]
 
             if active_game and not any(g["id"] == active_game["id"] for g in data["games"]):
                 active_exe = None
+                active_pid = None
                 active_game = None
                 session_start_iso = None
                 accumulated_seconds = 0.0
                 is_paused = False
+                _state_rev += 1
 
             if running_exe and not active_exe:
                 active_exe = running_exe
+                active_pid = running_pid
                 active_game = get_or_create_game(data, running_name, running_exe, detected_path, game_id=matched_id)
                 session_start_iso = datetime.now(timezone.utc).isoformat()
                 accumulated_seconds = 0.0
                 is_paused = False
+                _state_rev += 1
+                if settings.get("autoMinimizeOnLaunch") and main_window:
+                    try:
+                        if settings.get("minimizeToTray"):
+                            ensure_tray_icon()
+                            main_window.hide()
+                        else:
+                            main_window.minimize()
+                    except Exception:
+                        pass
 
             elif running_exe and (
                 (matched_id and active_game and active_game["id"] == matched_id)
                 or (not matched_id and active_exe == running_exe)
             ):
-                active_game = get_or_create_game(data, running_name, running_exe, detected_path, game_id=matched_id or (active_game["id"] if active_game else None))
+                active_pid = running_pid
+                if active_game is None or (matched_id and active_game.get("id") != matched_id):
+                    active_game = get_or_create_game(data, running_name, running_exe, detected_path, game_id=matched_id or (active_game["id"] if active_game else None))
                 should_pause = pause_setting and (fg_exe != running_exe)
+                if should_pause != is_paused:
+                    _state_rev += 1
                 if should_pause:
                     is_paused = True
                 else:
@@ -895,9 +991,11 @@ def tracker_loop():
                     save_data(data)
 
                 active_exe = None
+                active_pid = None
                 active_game = None
                 accumulated_seconds = 0.0
                 is_paused = False
+                _state_rev += 1
 
             live_status["activeGame"] = active_game
             live_status["activeExe"] = active_exe
@@ -1094,16 +1192,23 @@ HTML_PAGE = r"""<!DOCTYPE html>
     opacity: 0; transition: opacity 0.25s ease;
   }
   .orb {
-    position: absolute; border-radius: 50%; filter: blur(100px); opacity: 0.46;
-    animation: floatOrb 18s ease-in-out infinite alternate; transition: background 0.4s, opacity 0.4s;
+    position: absolute; border-radius: 50%; opacity: 0.28;
+    transition: background 0.4s, opacity 0.4s; pointer-events: none;
   }
-  .orb-1 { width: 540px; height: 540px; background: var(--orb-1); top: -180px; left: -120px; }
-  .orb-2 { width: 480px; height: 480px; background: var(--orb-2); bottom: -170px; right: 14%; animation-delay: -6s; }
-  .orb-3 { width: 400px; height: 400px; background: var(--orb-3); top: 28%; right: -110px; animation-delay: -12s; }
-  @keyframes floatOrb {
-    0% { transform: translate(0, 0) scale(1); }
-    100% { transform: translate(35px, -25px) scale(1.08); }
+  .orb-1 { width: 640px; height: 640px; background: radial-gradient(circle, var(--orb-1) 0%, transparent 68%); top: -220px; left: -160px; }
+  .orb-2 { width: 580px; height: 580px; background: radial-gradient(circle, var(--orb-2) 0%, transparent 68%); bottom: -210px; right: 12%; }
+  .orb-3 { width: 500px; height: 500px; background: radial-gradient(circle, var(--orb-3) 0%, transparent 68%); top: 24%; right: -150px; }
+  body.perf-saver * { animation: none !important; transition: none !important; }
+  body.perf-saver .sidebar,
+  body.perf-saver .center-pane,
+  body.perf-saver .right-panel,
+  body.perf-saver .tool-popover,
+  body.perf-saver .modal,
+  body.perf-saver .ctx-menu,
+  body.perf-saver .bulk-bar {
+    backdrop-filter: none !important;
   }
+  body.perf-saver .orb { display: none; }
 
   ::-webkit-scrollbar { width: 5px; height: 5px; }
   ::-webkit-scrollbar-track { background: transparent; }
@@ -1118,7 +1223,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   /* LEFT SIDEBAR */
   .sidebar {
     background: var(--glass-sidebar);
-    backdrop-filter: blur(32px) saturate(180%);
+    backdrop-filter: blur(14px) saturate(145%);
     border-right: 1px solid var(--border-glass);
     padding: 20px 14px 16px;
     display: flex; flex-direction: column; justify-content: space-between;
@@ -1180,21 +1285,21 @@ HTML_PAGE = r"""<!DOCTYPE html>
     background: none; border: none; padding: 4px 2px 0; cursor: pointer;
     font-family: inherit; font-size: 10.5px; font-weight: 500; letter-spacing: 0.02em;
     text-align: center; width: 100%;
-    background-image: linear-gradient(105deg, rgba(255,255,255,0.42) 0%, rgba(255,255,255,0.46) 38%, rgba(255,255,255,0.82) 50%, rgba(255,255,255,0.46) 62%, rgba(255,255,255,0.42) 100%);
-    background-size: 220% 100%;
-    -webkit-background-clip: text; background-clip: text; color: transparent;
-    filter: drop-shadow(0 0 4px rgba(255,255,255,0.14));
-    animation: softShine 4.8s ease-in-out infinite;
-    transition: filter 0.2s, transform 0.15s;
+    color: rgba(255, 255, 255, 0.56);
+    text-shadow: 0 0 6px rgba(255, 255, 255, 0.14);
+    transition: color 0.18s, text-shadow 0.18s;
   }
   body[data-theme="iphone"] .credit-link {
-    background-image: linear-gradient(105deg, rgba(51,65,85,0.72) 0%, rgba(51,65,85,0.72) 38%, rgba(255,255,255,0.92) 50%, rgba(51,65,85,0.72) 62%, rgba(51,65,85,0.72) 100%);
-    filter: drop-shadow(0 0 3px rgba(255,255,255,0.35));
+    color: rgba(51, 65, 85, 0.78);
+    text-shadow: 0 0 4px rgba(255, 255, 255, 0.35);
   }
-  .credit-link:hover { filter: drop-shadow(0 0 6px rgba(255,255,255,0.32)); }
-  @keyframes softShine {
-    0% { background-position: 160% 0; }
-    100% { background-position: -60% 0; }
+  .credit-link:hover {
+    color: rgba(255, 255, 255, 0.92);
+    text-shadow: 0 0 10px rgba(255, 255, 255, 0.36);
+  }
+  body[data-theme="iphone"] .credit-link:hover {
+    color: #0f172a;
+    text-shadow: 0 0 8px rgba(255, 255, 255, 0.7);
   }
   .btn {
     background: var(--pill-bg); color: var(--text);
@@ -1235,7 +1340,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
     display: flex; flex-direction: column; gap: 14px;
     height: 100vh; overflow: hidden;
     background: var(--glass-panel);
-    backdrop-filter: blur(22px) saturate(160%);
   }
   .center-scroll {
     flex: 1; overflow-y: auto; padding-right: 4px; padding-bottom: 66px;
@@ -1496,7 +1600,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .status-badge {
     display: inline-flex; align-items: center; gap: 5px;
     padding: 3px 9px; border-radius: 999px;
-    background: rgba(12, 16, 30, 0.65); backdrop-filter: blur(10px);
+    background: rgba(12, 16, 30, 0.78);
     border: 1px solid rgba(255, 255, 255, 0.2);
     color: #e2e8f0; font-size: 10px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
   }
@@ -1505,11 +1609,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .status-badge.paused { background: rgba(245, 158, 11, 0.34); border-color: rgba(251, 191, 36, 0.72); color: #fde68a; }
   .status-badge.missing { background: rgba(239, 68, 68, 0.38); border-color: rgba(248, 113, 113, 0.75); color: #fecaca; }
   .status-badge.unplayed { background: rgba(100, 116, 139, 0.42); border-color: rgba(148, 163, 184, 0.45); color: #cbd5e1; }
-  .status-badge.ready { background: rgba(15, 23, 42, 0.58); border-color: rgba(255, 255, 255, 0.22); color: #f8fafc; }
+  .status-badge.ready { background: rgba(15, 23, 42, 0.72); border-color: rgba(255, 255, 255, 0.22); color: #f8fafc; }
 
   .fav-btn {
     height: 28px; padding: 0 8px; border-radius: 999px;
-    background: rgba(12, 16, 30, 0.62); backdrop-filter: blur(10px);
+    background: rgba(12, 16, 30, 0.76);
     border: 1px solid rgba(255, 255, 255, 0.2); color: rgba(255, 255, 255, 0.88);
     display: inline-flex; align-items: center; gap: 4px; cursor: pointer; transition: 0.16s;
     font-size: 10.5px; font-weight: 600; font-family: inherit;
@@ -1683,7 +1787,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   /* RIGHT ACTIVITY & TRACKER PANEL (PERMANENTLY VISIBLE) */
   .right-panel {
     background: var(--glass-sidebar);
-    backdrop-filter: blur(32px) saturate(180%);
+    backdrop-filter: blur(14px) saturate(145%);
     border-left: 1px solid var(--border-glass);
     padding: 16px 14px; display: flex; flex-direction: column; gap: 11px;
     height: 100vh; overflow: hidden;
@@ -2181,6 +2285,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <button id="setTrayBtn" class="btn ghost-sm" onclick="toggleBoolSetting('minimizeToTray')">OFF</button>
             </div>
             <div class="setting-row">
+              <div class="setting-info"><strong>Auto-Optimize While Gaming (Low GPU)</strong><span>Pause background animations, blur &amp; UI redraws while playing to protect FPS</span></div>
+              <button id="setPerfModeBtn" class="btn ghost-sm" onclick="toggleBoolSetting('performanceMode')">ON</button>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info"><strong>Auto-Hide Window When Game Launches</strong><span>Automatically minimize or hide ChronoPlay to tray when a game starts</span></div>
+              <button id="setAutoMinBtn" class="btn ghost-sm" onclick="toggleBoolSetting('autoMinimizeOnLaunch')">OFF</button>
+            </div>
+            <div class="setting-row">
               <div class="setting-info"><strong>Confirm Before Removing Game</strong><span>Ask confirmation before removing a game or resetting data</span></div>
               <button id="setConfirmRemoveBtn" class="btn ghost-sm" onclick="toggleBoolSetting('confirmRemove')">ON</button>
             </div>
@@ -2212,9 +2324,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <!-- ABOUT -->
           <div id="stab-about" class="settings-pane">
             <div class="setting-row" style="flex-direction:column; align-items:flex-start; gap:8px;">
-              <strong style="font-size:15px;">ChronoPlay PC — v2.5.0</strong>
+              <strong style="font-size:15px;">ChronoPlay PC — v2.5.1</strong>
               <span style="font-size:12.5px; color:var(--muted);">Portable frosted-glass PC game launcher with automatic playtime tracking, Quick Launch pinning, Config Vault backups, personal achievements, and game notes.</span>
-              <div style="font-size:12px; color:var(--dim);">Update status: Running latest local build (v2.5.0)</div>
+              <div style="font-size:12px; color:var(--dim);">Update status: Running latest local build (v2.5.1)</div>
               <button class="btn ghost-sm" onclick="askOpenGithub()">Made by KingPlutoRequiem &rarr; GitHub</button>
             </div>
           </div>
@@ -2528,7 +2640,9 @@ function getSettings() {
     minSessionSeconds: 5,
     defaultLaunchArgs: '',
     runOnStartup: false,
-    minimizeToTray: false
+    minimizeToTray: false,
+    performanceMode: true,
+    autoMinimizeOnLaunch: false
   }, (appState.data && appState.data.settings) || {});
 }
 
@@ -2574,15 +2688,21 @@ function previewBgStyle() {
 }
 
 async function applySelectedTheme(themeName) {
+  const prevTheme = appState.data.theme || 'indigo';
   appState.data.theme = themeName;
   applyThemeUI(themeName);
   const sel = document.getElementById('setThemeSelect');
   if (sel) sel.value = themeName;
-  await fetch('/api/set-theme', {
+  const res = await fetch('/api/set-theme', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ theme: themeName })
   });
+  const out = await res.json().catch(() => ({}));
+  if ((prevTheme === 'transparent' || themeName === 'transparent') && prevTheme !== themeName && out.needsRelaunch) {
+    showToast('Restarting window to apply transparency mode...');
+    setTimeout(() => { fetch('/api/relaunch', { method: 'POST' }); }, 350);
+  }
 }
 
 async function setTheme(themeName) {
@@ -2591,12 +2711,11 @@ async function setTheme(themeName) {
     if (sel) sel.value = appState.data.theme || 'indigo';
     openConfirmModal(
       'Performance Warning',
-      'Transparent Frosted Glass uses real-time desktop acrylic & multi-layer blur compositing, which may affect your system and GPU performance.',
-      'You can switch back to Dark Mode or Dimmed White Glass anytime.',
-      'Enable Transparent Glass',
+      'Transparent Frosted Glass uses real-time desktop acrylic & translucent window compositing, which may reduce gaming FPS. ChronoPlay will restart briefly to enable window transparency.',
+      'Switching back to Dark Mode or Dimmed White restores zero-overhead opaque rendering.',
+      'Enable & Restart',
       async () => {
         await applySelectedTheme('transparent');
-        showToast('Transparent Frosted Glass enabled');
       },
       'warn'
     );
@@ -2626,14 +2745,35 @@ function toggleBoolSetting(key) {
   updateSetting(key, !cur);
 }
 
-async function refresh() {
+let lastStateSig = '';
+
+async function refresh(force = false) {
+  if (!force && document.hidden) return;
   try {
     const res = await fetch('/api/state');
     appState = await res.json();
+    const s = getSettings();
+    const live = appState.live || {};
+    const activeId = live.activeGame ? live.activeGame.id : '';
+    const gamingSaver = Boolean(s.performanceMode !== false && live.activeGame && !live.isPaused);
+    document.body.classList.toggle('perf-saver', gamingSaver);
+
     if (!defaultSortApplied && appState.data && appState.data.settings && appState.data.settings.defaultSort) {
       currentSort = appState.data.settings.defaultSort;
       defaultSortApplied = true;
     }
+
+    const sig = `${appState.rev || 0}|${activeId}|${live.isPaused ? 1 : 0}|${live.pauseOnBlur ? 1 : 0}`;
+    if (!force && sig === lastStateSig) {
+      // Lightweight live timer tick only: zero DOM rebuilds
+      if (live.activeGame) {
+        const tm = document.getElementById('liveTimer');
+        if (tm) tm.textContent = fmtHMS(live.currentSessionSeconds);
+        if (selectedGameId) updateDetailsLiveParts();
+      }
+      return;
+    }
+    lastStateSig = sig;
     applyThemeUI(appState.data.theme);
     renderFromCache();
     if (selectedGameId) updateDetailsLiveParts();
@@ -4028,6 +4168,8 @@ function renderSettingsUI() {
 
   document.getElementById('setStartupBtn').textContent = s.runOnStartup ? 'ON' : 'OFF';
   document.getElementById('setTrayBtn').textContent = s.minimizeToTray ? 'ON' : 'OFF';
+  document.getElementById('setPerfModeBtn').textContent = s.performanceMode !== false ? 'ON' : 'OFF';
+  document.getElementById('setAutoMinBtn').textContent = s.autoMinimizeOnLaunch ? 'ON' : 'OFF';
   document.getElementById('setConfirmRemoveBtn').textContent = s.confirmRemove ? 'ON' : 'OFF';
 
   const folders = appState.data.scanFolders || [];
@@ -4329,8 +4471,11 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-refresh();
-setInterval(refresh, 2000);
+refresh(true);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refresh(true);
+});
+setInterval(() => { refresh(false); }, 3000);
 </script>
 </body>
 </html>
@@ -4414,10 +4559,33 @@ class RequestHandler(BaseHTTPRequestHandler):
             theme = body.get("theme", "indigo")
             with state_lock:
                 data = load_data()
+                prev_theme = data.get("theme", "indigo")
                 data["theme"] = theme
                 save_data(data)
             apply_window_transparency(main_window, theme)
+            needs_relaunch = (prev_theme == "transparent" or theme == "transparent") and (prev_theme != theme)
+            self._send_json({"ok": True, "needsRelaunch": needs_relaunch})
+
+        elif self.path == "/api/relaunch":
             self._send_json({"ok": True})
+            def _do_relaunch():
+                time.sleep(0.18)
+                try:
+                    remove_tray_icon()
+                    if _http_server:
+                        _http_server.shutdown()
+                        _http_server.server_close()
+                except Exception:
+                    pass
+                try:
+                    if getattr(sys, "frozen", False):
+                        subprocess.Popen([sys.executable], cwd=APP_DIR, close_fds=True)
+                    else:
+                        subprocess.Popen([sys.executable, os.path.abspath(__file__)], cwd=APP_DIR, close_fds=True)
+                except Exception:
+                    pass
+                os._exit(0)
+            threading.Thread(target=_do_relaunch, daemon=True).start()
 
         elif self.path == "/api/save-settings":
             patch = body.get("settings", {})
@@ -5270,14 +5438,19 @@ def bind_window_events(win):
     except Exception:
         pass
 
+_http_server = None
+
 def start_server():
-    server = HTTPServer(("127.0.0.1", PORT), RequestHandler)
-    server.serve_forever()
+    global _http_server
+    HTTPServer.allow_reuse_address = True
+    _http_server = HTTPServer(("127.0.0.1", PORT), RequestHandler)
+    _http_server.serve_forever()
 
 if __name__ == "__main__":
     threading.Thread(target=tracker_loop, daemon=True).start()
     threading.Thread(target=start_server, daemon=True).start()
 
+    initial_theme = load_data().get("theme", "indigo")
     main_window = webview.create_window(
         "ChronoPlay PC — Launcher, Scanner & Tracker",
         f"http://127.0.0.1:{PORT}",
@@ -5285,7 +5458,7 @@ if __name__ == "__main__":
         height=820,
         min_size=(960, 640),
         background_color="#060913",
-        transparent=True,
+        transparent=(initial_theme == "transparent"),
     )
     webview.start(
         bind_window_events,

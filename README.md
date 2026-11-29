@@ -14,7 +14,7 @@
 
 ## Overview
 
-**ChronoPlay PC (v2.5.0)** brings your entire PC game library—Steam, Epic Games, GOG, Xbox, and standalone DRM-free folders—into a single sleek desktop launcher without bloat, logins, or background DRM overhead. Everything is stored portably alongside the app in JSON and local folders.
+**ChronoPlay PC (v2.5.1)** brings your entire PC game library—Steam, Epic Games, GOG, Xbox, and standalone DRM-free folders—into a single sleek desktop launcher without bloat, logins, or background DRM overhead. Everything is stored portably alongside the app in JSON and local folders.
 
 ## Key Features
 
@@ -56,9 +56,9 @@
 - **Library:** Default view & sort, metadata/notes auto-fetch toggle & **Fetch Missing** batch updater, scan folder manager.
 - **Tracking:** Playtime tracking toggle, Alt-Tab auto-pause toggle, minimum session threshold, clear session history.
 - **Launching:** Global default launch arguments, `Alt+1..9` shortcut toggle, executable manager.
-- **General:** Launch on Windows startup (`HKCU\...\Run`), minimize to Windows system tray, confirm before removing games/data.
+- **General:** Launch on Windows startup (`HKCU\...\Run`), minimize to Windows system tray, **Auto-Optimize While Gaming (Low GPU)**, **Auto-Hide Window When Game Launches**, confirm before removing games/data.
 - **Data:** JSON library backup, CSV session export, JSON restore (`Merge` / `Replace`), reset all data.
-- **About:** Version info (`v2.5.0`) and attribution link.
+- **About:** Version info (`v2.5.1`) and attribution link. See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ---
 
