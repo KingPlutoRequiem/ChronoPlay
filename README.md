@@ -1,34 +1,111 @@
-# ChronoPlay-GameLauncher
+<p align="center">
+  <img src="chronoplay.png" alt="ChronoPlay Icon" width="120" />
+</p>
 
-ChronoPlay PC (v2.5.0) is a lightweight, portable Windows PC game launcher, automatic game scanner, live playtime tracker, and config backup utility built in Python using PyWebView (Edge WebView2) and native Win32 APIs—made by KingPlutoRequiem.
+<h1 align="center">ChronoPlay PC</h1>
 
-Core Capabilities
+<p align="center">
+  A lightweight, portable, frosted-glass PC game launcher, automatic scanner, playtime tracker, and config vault for Windows.<br/>
+  Built with Python, PyWebView (Edge WebView2), and native Win32 APIs.<br/>
+  <strong>Made by <a href="https://github.com/KingPlutoRequiem">KingPlutoRequiem</a></strong>
+</p>
 
-Unified Game Library & Adaptive Layout:
+---
 
-Automatically scales the grid layout to your library size (Auto mode displays a centered featured card for 1 game, large cards for 2–3 games, medium cards for 4–10 games, and a compact grid for 11+), or switches manually between Compact, Medium, Large, and List View.
-Includes a centered Welcome / Empty State when empty, custom categories (My Games) with hover animations, Favorites bookmarking, live search (Ctrl+F), status/genre filter popovers, 5 sort modes (Recently Played, Name A→Z, Genre, Most Played, Most Sessions), inline + Quick Add, drag-and-drop .exe importing, and multi-select (Ctrl+A / Ctrl+Click) bulk actions.
+## Overview
 
-Automatic PC Scanner & Online Metadata / Notes Fetching:
+**ChronoPlay PC (v2.5.0)** brings your entire PC game library—Steam, Epic Games, GOG, Xbox, and standalone DRM-free folders—into a single sleek desktop launcher without bloat, logins, or background DRM overhead. Everything is stored portably alongside the app in JSON and local folders.
 
-Scans Steam (libraryfolders.vdf + common paths), Epic Games manifests, GOG, Xbox, and custom user folders to detect game executables and flag ambiguous folders for quick one-click selection.
-Queries the Steam Store API, Steam CDN, and PCGamingWiki MediaWiki API (🌐 Scan Online / Fetch Missing) to fetch slot-fitted HD artwork (capsule_616x353.jpg cards, library_hero.jpg wide Details hero banners, library_600x900_2x.jpg posters) alongside structured Game Notes (overview, developer/publisher, release date, DirectX/controller info, config paths, and save-file locations).
+## Key Features
 
-Game Details View & Portable Config Vault:
+### Frosted-Glass Multi-Theme UI
+- **7 Built-in Glass Themes:**
+  - **Dimmed White Glass** (`iphone`)
+  - **Dark Mode Glass** (`dark`)
+  - **Midnight Glass** (`indigo`)
+  - **Cyberpunk Neon** (`cyberpunk`)
+  - **Emerald Forest** (`emerald`)
+  - **Solar Amber** (`amber`)
+  - **Transparent Frosted Glass** (`transparent`) — uses Windows 11 DWM Acrylic (`DWMWA_SYSTEMBACKDROP_TYPE`) / Win10 Composition blur + alpha-transparent WebView2 so your desktop blurs behind the app (includes a performance warning prompt before enabling).
+- **Custom Backgrounds & Accent Colors:** Override accent color globally, pick any wallpaper or game hero art as your app backdrop, and tune background blur & dimming sliders live.
+- **Adaptive Library Grid & List View:** Automatically adapts card sizing based on library size (`1` featured card, `2–3` large cards, `4–10` medium cards, `11+` compact grid), or lock to `Compact`, `Medium`, `Large`, or compact `List View`.
+- **Intentional Empty State:** Centered Welcome view (`+ Add Your First Game`, `Auto-Scan PC`, and drag-and-drop `.exe` hint) when the library is empty.
 
-Clicking any game opens a dedicated details page featuring its hero banner, total playtime, session count, last played timestamp, executable path + Open Folder / Locate Missing .EXE, global + per-game custom launch arguments, editable Game Notes, per-game Personal Achievements checklists, and Game Session History.
-Config Vault lets you link .ini, .cfg, keybind files, or controller/save folders per game and back up or restore snapshots inside config_vault/.
+### Game Library, Scanner & Online Metadata
+- **Auto-Scan PC:** Scans Steam (`libraryfolders.vdf` + standard paths), Epic Games manifests, GOG, Xbox, and custom user-added folders, automatically matching main `.exe` binaries and listing ambiguous folders for quick selection.
+- **HD Artwork Fetching (Steam CDN):** Automatically fetches slot-appropriate art instead of cropping small headers:
+  - `capsule_616x353.jpg` for library grid cards
+  - `library_hero.jpg` (or screenshot/background fallback) for wide Game Details hero banners
+  - `library_600x900_2x.jpg` portrait posters for Game Details
+- **Online Game Notes Scanner (Steam Store + PCGamingWiki):** Automatically or on-demand (`🌐 Scan Online`) fetches game overview, developer/publisher, release date, controller/DirectX info, config file paths, and save game locations into each game's **Game Notes**.
+- **Search, Filter, Sort & Custom Categories:** Live search (`Ctrl+F`), status/genre filters, sorting (`Recently Played`, `Name A→Z`, `Genre`, `Most Played`, `Most Sessions`), custom categories, bookmarks/Favorites, and inline **+ Quick Add**.
 
-Quick Launch, Context Menu & Live Playtime Tracking:
+### Dedicated Game Details & Config Vault
+- **Game Details Page:** Single-click any game to open its hero header, total playtime, session count, last played, executable path + **Open Folder**, per-game **Launch Arguments**, **Game Notes** (`Save Notes` & `Scan Online`), **Personal Achievements** checklist, and **Game Session History**.
+- **Config Vault:** Link `.ini`, `.cfg`, keybind files, or save/profile folders per game and create/restore portable snapshots inside `config_vault/`.
 
-Dedicated Quick Launch sidebar list supports pinning/unpinning independently of Favorites, drag-and-drop or ↑/↓ reordering, hover play buttons, and Alt+1–Alt+9 keyboard launch shortcuts.
-Right-clicking any game opens a frosted-glass context menu (Play, Open game folder, Edit game, Add/Remove from Quick Launch, View play history, Remove from library), and double-clicking launches immediately.
-Background process polling tracks active playtime in real time on the right-hand Currently Playing widget—with optional Alt-Tab Auto-Pause and minimum session threshold filtering—alongside Statistics (Total, Owned, Today), Most Played, a Weekly Activity bar chart, and Recent Activity logs.
+### Launching, Tracking & Quick Launch
+- **Dedicated Quick Launch:** Right-click any game → **Add to Quick Launch** (independent of Favorites), reorder via drag-and-drop or `↑`/`↓` hover arrows, hover `▶` play button, and `Alt+1`–`Alt+9` global shortcuts inside the app.
+- **Live Playtime Tracker:** Monitors running game processes automatically, with optional **Alt-Tab Auto-Pause** (pauses timing when the game window loses focus) and configurable minimum session duration (`5s`–`60s`).
+- **Right-Click Context Menu & Bulk Selection:** Right-click any card/row for `Play`, `Open game folder`, `Edit game`, `Add/Remove Quick Launch`, `View play history`, or `Remove from library`. Press `Ctrl+A` (or `Ctrl+Click`) to bulk-pin, categorize, or remove games.
+- **Drag & Drop `.exe`:** Drop any `.exe` onto the ChronoPlay window to add it directly.
+- **Always-Visible Right Activity Panel:** Shows **Currently Playing** (with live `HH:MM:SS` timer & pause state), **Statistics** (`Total`, `Owned`, `Today`), **Most Played**, **Weekly Activity** bar chart, and **Recent Activity** logs.
 
-7 Frosted-Glass Themes & Full Settings Suite:
+### Full 7-Tab Settings Page
+- **Appearance:** Theme selector, custom accent swatches/color picker, custom background & blur/dim sliders, card size & card style (`Rounded Glass`, `Sharp Minimal`, `Neon Border`), discovery shelves toggle.
+- **Library:** Default view & sort, metadata/notes auto-fetch toggle & **Fetch Missing** batch updater, scan folder manager.
+- **Tracking:** Playtime tracking toggle, Alt-Tab auto-pause toggle, minimum session threshold, clear session history.
+- **Launching:** Global default launch arguments, `Alt+1..9` shortcut toggle, executable manager.
+- **General:** Launch on Windows startup (`HKCU\...\Run`), minimize to Windows system tray, confirm before removing games/data.
+- **Data:** JSON library backup, CSV session export, JSON restore (`Merge` / `Replace`), reset all data.
+- **About:** Version info (`v2.5.0`) and attribution link.
 
-Includes Dimmed White Glass, Dark Mode Glass, Midnight Glass, Cyberpunk Neon, Emerald Forest, Solar Amber, and Transparent Frosted Glass (Windows 11 DWM Acrylic / WebView2 transparency with a performance warning confirmation), plus custom accent colors and blurred/dimmed custom wallpapers.
-Dedicated 7-tab Settings page (Appearance, Library, Tracking, Launching, General, Data, About) covering Windows startup registration (HKCU\...\Run), minimize-to-system-tray (Shell_NotifyIcon), confirmation toggles, JSON backup/merge/replace, CSV session export, and data reset. 
+---
 
-![image alt](https://github.com/KingPlutoRequiem/ChronoPlay/blob/f733e30d76169547b6a4f204bd81f654abc0d41b/ChronoPlay_P2erH2cFSA.png)
+## Keyboard Shortcuts
 
+| Shortcut | Action |
+|---|---|
+| `Ctrl + F` | Focus search bar |
+| `Ctrl + A` | Select all visible games (when not typing in a field) |
+| `Double-click` game | Launch game (or locate missing `.exe`) |
+| `Right-click` game | Open game context menu |
+| `Alt + 1` .. `Alt + 9` | Launch pinned Quick Launch games |
+| `Esc` | Close modals/menus, clear selection, or return to library |
+
+---
+
+## Running from Source
+
+Requires **Windows 10 / 11**, **Python 3.10+**, and Microsoft Edge WebView2 Runtime (pre-installed on Windows 11).
+
+```powershell
+pip install -r requirements.txt
+python game_tracker_daemon.py
+```
+
+Or double-click [start.bat](start.bat).
+
+## Building `ChronoPlay.exe`
+
+```powershell
+pip install pyinstaller
+python -m PyInstaller ChronoPlay.spec --noconfirm
+```
+
+The portable build will be output to `dist\ChronoPlay\ChronoPlay.exe`.
+
+---
+
+## Privacy & Local Storage
+
+- ChronoPlay runs completely locally (`127.0.0.1:8765`, with same-origin checks on POST API endpoints) and stores all library, session, and config data beside the executable in `chronoplay_pc_data.json`, `chronoplay_executables.json`, `config_vault/`, and `game_assets/`.
+- Outbound HTTPS requests are made only to Steam Store / Steam CDN and the PCGamingWiki MediaWiki API when fetching game metadata, covers, or online notes.
+- See [SECURITY.md](SECURITY.md) for vulnerability reporting details.
+
+## Contributing & License
+
+Contributions, bug reports, and feature requests are welcome!
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+- Please follow our [Code of Conduct](CODE_OF_CONDUCT.md).
+- Released under the [MIT License](LICENSE).
