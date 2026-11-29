@@ -28,4 +28,4 @@ Background process polling tracks active playtime in real time on the right-hand
 7 Frosted-Glass Themes & Full Settings Suite:
 
 Includes Dimmed White Glass, Dark Mode Glass, Midnight Glass, Cyberpunk Neon, Emerald Forest, Solar Amber, and Transparent Frosted Glass (Windows 11 DWM Acrylic / WebView2 transparency with a performance warning confirmation), plus custom accent colors and blurred/dimmed custom wallpapers.
-Dedicated 7-tab Settings page (Appearance, Library, Tracking, Launching, General, Data, About) covering Windows startup registration (HKCU\...\Run), minimize-to-system-tray (Shell_NotifyIcon), confirmation toggles, JSON backup/merge/replace, CSV session export, and data reset.
+Dedicated 7-tab Settings page (Appearance, Library, Tracking, Launching, General, Data, About) covering Windows startup registration (HKCU\...\Run), minimize-to-system-tray (Shell_NotifyIcon), confirmation toggles, JSON backup/merge/replace, CSV session export, and data reset. 
