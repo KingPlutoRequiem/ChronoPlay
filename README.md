@@ -37,8 +37,6 @@
 
 ## Screenshots
 
-> Screenshot captures for **v2.7.0** are staged in [`docs/screenshots/`](docs/screenshots/). Follow [docs/screenshots/README.md](docs/screenshots/README.md) to populate these views cleanly before tagging the public release:
-
 | Home Dashboard | Game Library |
 |---|---|
 | ![Home Dashboard](docs/screenshots/home.png) | ![Game Library](docs/screenshots/library.png) |
