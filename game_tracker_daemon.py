@@ -6,6 +6,8 @@ import os
 import re
 import html
 import uuid
+import copy
+import base64
 import shutil
 import shlex
 import mimetypes
@@ -27,7 +29,7 @@ import win32process
 import webview
 from webview.dom import DOMEventHandler
 
-APP_VERSION = "2.5.1"
+APP_VERSION = "2.6.0"
 
 # ==========================================
 # 1. PORTABLE FOLDER PATHS (Works for .py and .exe)
@@ -60,6 +62,75 @@ _state_rev = 1
 _cached_data = None
 _data_mtime = -1.0
 _exe_exists_cache = {}
+_undo_stack = []
+
+_nvml_lib = None
+_nvml_dev = None
+_nvml_name = ""
+_nvml_checked = False
+
+def get_system_perf():
+    global _nvml_lib, _nvml_dev, _nvml_name, _nvml_checked
+    cpu = round(psutil.cpu_percent(interval=None), 1)
+    vm = psutil.virtual_memory()
+    ram_pct = round(vm.percent, 1)
+    ram_used_gb = round(vm.used / (1024 ** 3), 1)
+    ram_total_gb = round(vm.total / (1024 ** 3), 1)
+
+    gpu_util = None
+    vram_used = None
+    vram_total = None
+    gpu_name = _nvml_name
+
+    if not _nvml_checked:
+        _nvml_checked = True
+        try:
+            lib = ctypes.WinDLL("nvml.dll")
+            if lib.nvmlInit_v2() == 0:
+                dev = ctypes.c_void_p()
+                if lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(dev)) == 0:
+                    buf = ctypes.create_string_buffer(96)
+                    lib.nvmlDeviceGetName(dev, buf, 96)
+                    _nvml_name = buf.value.decode("utf-8", errors="ignore").strip()
+                    _nvml_lib = lib
+                    _nvml_dev = dev
+                    gpu_name = _nvml_name
+        except Exception:
+            _nvml_lib = None
+
+    if _nvml_lib and _nvml_dev:
+        try:
+            class _Util(ctypes.Structure):
+                _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+            class _Mem(ctypes.Structure):
+                _fields_ = [("total", ctypes.c_uint64), ("free", ctypes.c_uint64), ("used", ctypes.c_uint64)]
+            u = _Util()
+            m = _Mem()
+            if _nvml_lib.nvmlDeviceGetUtilizationRates(_nvml_dev, ctypes.byref(u)) == 0:
+                gpu_util = int(u.gpu)
+            if _nvml_lib.nvmlDeviceGetMemoryInfo(_nvml_dev, ctypes.byref(m)) == 0:
+                vram_used = int(m.used // (1024 * 1024))
+                vram_total = int(m.total // (1024 * 1024))
+        except Exception:
+            pass
+
+    return {
+        "cpu": cpu,
+        "ramPct": ram_pct,
+        "ramUsedGb": ram_used_gb,
+        "ramTotalGb": ram_total_gb,
+        "gpuName": gpu_name,
+        "gpuUtil": gpu_util,
+        "vramUsedMb": vram_used,
+        "vramTotalMb": vram_total,
+    }
+
+def push_undo(label, data_snapshot=None):
+    snap_data = copy.deepcopy(data_snapshot if data_snapshot is not None else load_data())
+    snap_exes = copy.deepcopy(GAME_EXECUTABLES)
+    _undo_stack.append({"label": label, "data": snap_data, "exes": snap_exes})
+    if len(_undo_stack) > 15:
+        _undo_stack.pop(0)
 
 DEFAULT_EXECUTABLES = {
     "eldenring.exe": {"title": "Elden Ring", "launchPath": ""},
@@ -152,6 +223,8 @@ def load_data():
         "minimizeToTray": False,
         "performanceMode": True,
         "autoMinimizeOnLaunch": False,
+        "offlineMode": False,
+        "showPerfMonitor": False,
     }
     default_struct = {
         "games": [],
@@ -184,7 +257,16 @@ def load_data():
                     g.setdefault("bannerUrl", "")
                     g.setdefault("lastPlayed", "")
                     g.setdefault("notes", "")
+                    if not isinstance(g.get("noteTabs"), dict):
+                        g["noteTabs"] = {"general": g["notes"], "builds": "", "tips": "", "story": ""}
+                    else:
+                        g["noteTabs"].setdefault("general", g["notes"])
+                        g["noteTabs"].setdefault("builds", "")
+                        g["noteTabs"].setdefault("tips", "")
+                        g["noteTabs"].setdefault("story", "")
                     g.setdefault("achievements", [])
+                    g.setdefault("backupHistory", [])
+                    g.setdefault("modLinks", [])
                     g.setdefault("addedAt", "")
                 _cached_data = loaded
                 try:
@@ -313,7 +395,7 @@ def _fetch_pcgw_info(titles):
             continue
     return saves[:4], configs[:4], direct3d, wiki_url
 
-def fetch_online_game_info(game_name, include_notes=True):
+def fetch_online_game_info(game_name, include_notes=True, force_online=False):
     info = {
         "logoUrl": "",
         "bannerUrl": "",
@@ -322,6 +404,8 @@ def fetch_online_game_info(game_name, include_notes=True):
         "notes": "",
         "canonicalTitle": game_name,
     }
+    if not force_online and (load_data().get("settings") or {}).get("offlineMode"):
+        return info
     try:
         url = f"https://store.steampowered.com/api/storesearch/?term={requests.utils.quote(game_name)}&l=english&cc=US"
         resp = requests.get(url, timeout=4).json()
@@ -427,6 +511,9 @@ def fetch_game_logo(game_name):
     logo_url, _ = fetch_game_metadata(game_name)
     return logo_url
 
+def _norm_title(title):
+    return re.sub(r"[^a-z0-9]", "", (title or "").lower())
+
 def _norm_path(p):
     if not p or "://" in p:
         return (p or "").strip().lower()
@@ -454,12 +541,13 @@ def get_or_create_game(
         target = next((g for g in data["games"] if g["id"] == game_id), None)
     if not target:
         norm_lp = _norm_path(launch_path)
+        norm_t = _norm_title(game_name)
         for g in data["games"]:
             g_lp = _norm_path(g.get("launchPath", ""))
             if norm_lp and g_lp and norm_lp == g_lp:
                 target = g
                 break
-            if g["title"].lower() == game_name.lower():
+            if norm_t and _norm_title(g.get("title", "")) == norm_t:
                 target = g
                 break
             if exe_name and g.get("exeName", "").lower() == exe_name.lower() and not (norm_lp and g_lp and norm_lp != g_lp):
@@ -526,6 +614,7 @@ def get_or_create_game(
     fetched = {"logoUrl": "", "bannerUrl": "", "iconUrl": "", "genre": "", "notes": ""}
     if auto_fetch and (not logo_url or not banner_url or not icon_url or genre is None or notes is None):
         fetched = fetch_online_game_info(game_name, include_notes=True)
+    init_notes = notes if notes is not None else fetched["notes"]
     new_game = {
         "id": f"game_{uuid.uuid4().hex[:8]}",
         "title": game_name,
@@ -536,12 +625,15 @@ def get_or_create_game(
         "collections": collections or [],
         "configPaths": [],
         "lastBackup": "",
+        "backupHistory": [],
+        "modLinks": [],
         "lastPlayed": "",
         "addedAt": datetime.now().strftime("%Y-%m-%d"),
         "logoUrl": logo_url if logo_url else fetched["logoUrl"],
         "bannerUrl": banner_url if banner_url else fetched["bannerUrl"],
         "iconUrl": icon_url if icon_url else fetched["iconUrl"],
-        "notes": notes if notes is not None else fetched["notes"],
+        "notes": init_notes,
+        "noteTabs": {"general": init_notes, "builds": "", "tips": "", "story": ""},
         "achievements": [],
         "totalSeconds": 0,
     }
@@ -707,55 +799,100 @@ def scan_pc_for_games(data):
 # ==========================================
 # 4. SETTINGS SYNC (CONFIG / KEYBIND VAULT)
 # ==========================================
-def backup_game_configs(game):
+def _dir_size(path):
+    total = 0
+    if os.path.isfile(path):
+        return os.path.getsize(path)
+    for root_d, _, files in os.walk(path):
+        for fn in files:
+            try:
+                total += os.path.getsize(os.path.join(root_d, fn))
+            except Exception:
+                pass
+    return total
+
+def backup_game_configs(game, label=""):
     paths = game.get("configPaths") or []
     if not paths:
-        return False, "No config files or folders linked for this game."
+        return False, "No save or config files/folders linked for this game."
 
     game_vault = os.path.join(VAULT_DIR, game["id"])
-    if os.path.exists(game_vault):
-        shutil.rmtree(game_vault, ignore_errors=True)
-    os.makedirs(game_vault, exist_ok=True)
+    backups_root = os.path.join(game_vault, "backups")
+    bid = f"b_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}"
+    snap_dir = os.path.join(backups_root, bid)
+    os.makedirs(snap_dir, exist_ok=True)
 
     manifest = []
     copied = 0
+    total_bytes = 0
     for idx, src in enumerate(paths):
         if not os.path.exists(src):
             continue
         base_name = os.path.basename(src.rstrip("\\/")) or f"item_{idx}"
-        dst = os.path.join(game_vault, f"{idx}_{base_name}")
+        dst = os.path.join(snap_dir, f"{idx}_{base_name}")
         try:
             if os.path.isdir(src):
                 shutil.copytree(src, dst, dirs_exist_ok=True)
             else:
                 shutil.copy2(src, dst)
+            total_bytes += _dir_size(dst)
             manifest.append({"index": idx, "name": base_name, "originalPath": src, "isDir": os.path.isdir(src)})
             copied += 1
         except Exception:
             continue
 
     if copied == 0:
+        shutil.rmtree(snap_dir, ignore_errors=True)
         return False, "Could not copy any linked files (verify paths exist)."
 
-    with open(os.path.join(game_vault, "_manifest.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(snap_dir, "_manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
 
-    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
-    game["lastBackup"] = stamp
-    return True, f"Backed up {copied} config item(s) at {stamp}"
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    game["lastBackup"] = stamp[:16]
+    hist = game.setdefault("backupHistory", [])
+    hist.insert(0, {
+        "id": bid,
+        "timestamp": stamp,
+        "label": (label or "").strip() or f"Snapshot #{len(hist) + 1}",
+        "fileCount": copied,
+        "sizeBytes": total_bytes,
+    })
+    # Retain up to 12 backups per game to keep vault tidy
+    while len(hist) > 12:
+        old = hist.pop()
+        old_dir = os.path.join(backups_root, old.get("id", ""))
+        if os.path.isdir(old_dir):
+            shutil.rmtree(old_dir, ignore_errors=True)
 
-def restore_game_configs(game):
+    return True, f"Saved backup '{hist[0]['label']}' ({copied} item(s)) at {stamp[:16]}"
+
+def restore_game_configs(game, backup_id=""):
     game_vault = os.path.join(VAULT_DIR, game["id"])
-    manifest_file = os.path.join(game_vault, "_manifest.json")
-    if not os.path.exists(manifest_file):
-        return False, "No backup snapshot found in Config Vault."
+    backups_root = os.path.join(game_vault, "backups")
+    target_dir = ""
+    if backup_id:
+        cand = os.path.join(backups_root, os.path.basename(backup_id))
+        if os.path.isfile(os.path.join(cand, "_manifest.json")):
+            target_dir = cand
+    elif game.get("backupHistory"):
+        latest_id = game["backupHistory"][0].get("id", "")
+        cand = os.path.join(backups_root, os.path.basename(latest_id))
+        if os.path.isfile(os.path.join(cand, "_manifest.json")):
+            target_dir = cand
 
-    with open(manifest_file, "r", encoding="utf-8") as f:
+    if not target_dir and os.path.isfile(os.path.join(game_vault, "_manifest.json")):
+        target_dir = game_vault
+
+    if not target_dir:
+        return False, "No backup snapshot found in Save & Config Vault."
+
+    with open(os.path.join(target_dir, "_manifest.json"), "r", encoding="utf-8") as f:
         manifest = json.load(f)
 
     restored = 0
     for item in manifest:
-        src = os.path.join(game_vault, f"{item['index']}_{item['name']}")
+        src = os.path.join(target_dir, f"{item['index']}_{item['name']}")
         dst = item["originalPath"]
         if not os.path.exists(src):
             continue
@@ -771,7 +908,20 @@ def restore_game_configs(game):
 
     if restored == 0:
         return False, "Failed to restore files (check folder permissions)."
-    return True, f"Restored {restored} config item(s) to original paths!"
+    return True, f"Restored {restored} item(s) to original locations!"
+
+def delete_game_backup(game, backup_id):
+    hist = game.get("backupHistory") or []
+    bid = os.path.basename((backup_id or "").strip())
+    new_hist = [h for h in hist if h.get("id") != bid]
+    if len(new_hist) == len(hist):
+        return False, "Backup entry not found."
+    game["backupHistory"] = new_hist
+    bdir = os.path.join(VAULT_DIR, game["id"], "backups", bid)
+    if os.path.isdir(bdir):
+        shutil.rmtree(bdir, ignore_errors=True)
+    game["lastBackup"] = new_hist[0]["timestamp"][:16] if new_hist else ""
+    return True, "Deleted backup snapshot."
 
 # ==========================================
 # 5. WINDOWS PROCESS DETECTION & LAUNCHER
@@ -897,7 +1047,15 @@ def build_state_payload(data):
         gc["exeMissing"] = bool(lp and "://" not in lp and not _cached_path_exists(lp))
         enriched_games.append(gc)
     out_data["games"] = enriched_games
-    return {"data": out_data, "live": live_status, "rev": _state_rev}
+    perf = get_system_perf() if (data.get("settings") or {}).get("showPerfMonitor") else None
+    return {
+        "data": out_data,
+        "live": live_status,
+        "rev": _state_rev,
+        "perf": perf,
+        "undoAvailable": len(_undo_stack) > 0,
+        "undoLabel": _undo_stack[-1]["label"] if _undo_stack else "",
+    }
 
 def tracker_loop():
     global _state_rev
@@ -1881,15 +2039,65 @@ HTML_PAGE = r"""<!DOCTYPE html>
     padding: 2px 7px; border-radius: 6px; flex-shrink: 0;
   }
 
-  /* TOAST & MODALS & SETTINGS */
+  /* TOAST & MODALS & SETTINGS & TIMELINE & PERF WIDGET */
   .toast {
     position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
     background: var(--toast-bg); backdrop-filter: blur(22px);
     border: 1px solid var(--border-highlight);
     color: var(--text-strong); padding: 9px 16px; border-radius: 999px; font-size: 12.5px; font-weight: 500;
     box-shadow: var(--surface-shadow); opacity: 0; pointer-events: none; transition: 0.2s; z-index: 90;
+    display: inline-flex; align-items: center; gap: 10px;
   }
   .toast.show { opacity: 1; }
+  .toast.has-undo.show { pointer-events: auto; }
+  .toast-undo {
+    padding: 2px 9px; border-radius: 999px; border: 1px solid var(--accent);
+    background: var(--nav-active); color: var(--text-strong); font-size: 11px; font-weight: 650;
+    cursor: pointer; font-family: inherit;
+  }
+  .toast-undo:hover { background: var(--accent); color: #fff; }
+
+  .timeline-page {
+    flex: 1; display: none; flex-direction: column; gap: 14px; min-height: 0; overflow-y: auto; padding-right: 4px;
+  }
+  .timeline-page.open { display: flex; }
+  .timeline-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+  .tl-cols { display: grid; grid-template-columns: 1fr 1.15fr; gap: 14px; }
+  @media (max-width: 980px) { .tl-cols { grid-template-columns: 1fr; } }
+  .tl-game-row {
+    display: flex; flex-direction: column; gap: 5px; padding: 9px 11px; border-radius: 11px;
+    background: var(--glass-card); border: 1px solid var(--border-glass); cursor: pointer; transition: 0.14s;
+  }
+  .tl-game-row:hover { background: var(--glass-card-hover); border-color: var(--accent); }
+  .tl-track { height: 6px; border-radius: 999px; background: var(--pill-bg); overflow: hidden; }
+  .tl-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent), var(--accent-2)); }
+
+  .perf-widget {
+    border-radius: 12px; padding: 10px; background: var(--glass-card);
+    border: 1px solid var(--border-glass); display: none; flex-direction: column; gap: 7px; flex-shrink: 0;
+  }
+  .perf-widget.open { display: flex; }
+  .perf-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .perf-cell {
+    background: var(--pill-bg); border-radius: 8px; padding: 6px 7px; text-align: center;
+  }
+  .perf-k { font-size: 9.5px; color: var(--dim); text-transform: uppercase; font-weight: 600; }
+  .perf-v { font-size: 12px; font-weight: 700; color: var(--text-strong); margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+  .note-tabs { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 6px; }
+  .note-tab-btn {
+    padding: 4px 10px; border-radius: 8px; font-size: 11px; font-weight: 600; cursor: pointer;
+    background: var(--pill-bg); border: 1px solid transparent; color: var(--muted); font-family: inherit;
+  }
+  .note-tab-btn.active { background: var(--nav-active); border-color: var(--accent); color: var(--text-strong); }
+  .mod-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 10px; border-radius: 9px; background: var(--pill-bg); border: 1px solid var(--border-glass);
+  }
+  .warn-chip {
+    font-size: 11px; padding: 2px 9px; border-radius: 999px; cursor: pointer; font-weight: 600;
+    background: rgba(239,68,68,0.18); border: 1px solid rgba(248,113,113,0.45); color: var(--red);
+  }
 
   .modal-backdrop {
     position: fixed; inset: 0; background: var(--modal-backdrop); backdrop-filter: blur(12px);
@@ -1969,6 +2177,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <span class="brand-title">ChronoPlay</span>
       </div>
 
+      <div class="nav-group" style="margin-bottom:8px;">
+        <button class="nav-btn" id="btnNavTimeline" onclick="openTimeline()"><span class="nav-left-inner">&#128337; Gaming Timeline</span></button>
+      </div>
+
       <div class="nav-group">
         <div class="nav-label">
           <span>My Games</span>
@@ -1998,7 +2210,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <div class="sidebar-footer">
       <button class="btn primary" onclick="runAutoScan()">&#128269; Auto-Scan PC</button>
-      <button class="btn" onclick="openSettings('appearance')">&#9881; Settings</button>
+      <div style="display:flex; gap:6px;">
+        <button class="btn" style="flex:1;" onclick="openSettings('appearance')">&#9881; Settings</button>
+        <button id="btnUndoSide" class="btn ghost-sm" onclick="undoLastAction()" title="Undo last action (Ctrl+Z)" disabled style="opacity:0.45;">&#8630;</button>
+      </div>
       <button class="credit-link" title="Open GitHub profile" onclick="askOpenGithub()">Made by KingPlutoRequiem</button>
     </div>
   </aside>
@@ -2017,6 +2232,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
 
         <div class="toolbar-icon-group">
+          <button id="btnRandomGame" class="tool-square-btn" title="Pick a Random Game" onclick="pickRandomGame()">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.2" fill="currentColor"/><circle cx="15.5" cy="8.5" r="1.2" fill="currentColor"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/><circle cx="8.5" cy="15.5" r="1.2" fill="currentColor"/><circle cx="15.5" cy="15.5" r="1.2" fill="currentColor"/></svg>
+          </button>
+          <button id="btnSelectMode" class="tool-square-btn" title="Multi-Select Mode (Ctrl+A / Ctrl+Click)" onclick="toggleSelectMode()">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+          </button>
           <button id="btnSearchFocus" class="tool-square-btn" title="Search (Ctrl+F)" onclick="document.getElementById('searchBox').focus()">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
           </button>
@@ -2079,6 +2300,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
           <h2 id="libHeaderTitle">All Games</h2>
           <div id="activeFilterChips" class="active-filters-strip"></div>
+          <span id="brokenWarnBadge" class="warn-chip" style="display:none;" onclick="filterToBroken()" title="Click to show games with missing executables"></span>
         </div>
         <span id="filteredCount" style="font-size:12px; color:var(--dim);">0 games</span>
       </div>
@@ -2105,6 +2327,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div style="display:flex; gap:6px; flex-wrap:wrap;">
           <button class="btn ghost-sm" onclick="bulkAction('pin')">+ Quick Launch</button>
           <button class="btn ghost-sm" onclick="bulkAddCategory()">+ Category</button>
+          <button class="btn ghost-sm" onclick="bulkMoveCategory()">Move Category</button>
+          <button class="btn ghost-sm" onclick="bulkEditProps()">Edit Genre/Args</button>
           <button class="btn danger" style="padding:5px 10px; font-size:11.5px;" onclick="bulkRemove()">Remove Selected</button>
           <button class="btn ghost-sm" onclick="clearSelection()">Esc</button>
         </div>
@@ -2115,6 +2339,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <!-- DEDICATED GAME DETAILS VIEW -->
     <div id="gameDetailsView" class="details-view"></div>
+
+    <!-- DEDICATED GAMING TIMELINE VIEW -->
+    <div id="timelineView" class="timeline-page"></div>
 
     <!-- DEDICATED FULL SETTINGS PAGE -->
     <div id="settingsView" class="settings-page">
@@ -2228,6 +2455,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
               </div>
             </div>
             <div class="setting-row">
+              <div class="setting-info"><strong>Offline Mode (Offline-First)</strong><span>Work completely offline without making Steam or PCGamingWiki requests</span></div>
+              <button id="setOfflineBtn" class="btn ghost-sm" onclick="toggleBoolSetting('offlineMode')">OFF</button>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info"><strong>Duplicate &amp; Broken Shortcut Check</strong><span>Merge duplicate library entries or jump to missing .exe files</span></div>
+              <div style="display:flex; gap:6px;">
+                <button class="btn ghost-sm" onclick="findDuplicatesModal()">Find Duplicates</button>
+                <button id="setBrokenBtn" class="btn ghost-sm" onclick="filterToBroken(); closeSettings();">Check Missing (0)</button>
+              </div>
+            </div>
+            <div class="setting-row">
               <div class="setting-info"><strong>Game Scanning Folders</strong><span>Auto-scan Steam, Epic, GOG, Xbox &amp; custom folders</span></div>
               <button class="btn primary" style="padding:6px 12px; font-size:12px;" onclick="runAutoScan()">Scan PC Now</button>
             </div>
@@ -2253,6 +2491,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 <option value="30">30 seconds</option>
                 <option value="60">60 seconds</option>
               </select>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info"><strong>Live Performance Dashboard (CPU / GPU / RAM)</strong><span>Show real-time hardware usage widget in the right panel</span></div>
+              <button id="setPerfDashBtn" class="btn ghost-sm" onclick="toggleBoolSetting('showPerfMonitor')">OFF</button>
             </div>
             <div class="setting-row">
               <div class="setting-info"><strong>Clear Session History</strong><span>Reset recorded playtime &amp; session logs without deleting games</span></div>
@@ -2301,8 +2543,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <!-- DATA -->
           <div id="stab-data" class="settings-pane">
             <div class="setting-row">
+              <div class="setting-info"><strong>Share Stats Card (HTML)</strong><span>Export a standalone frosted-glass HTML stats page to share with friends</span></div>
+              <button class="btn primary" onclick="exportData('html')">Export HTML</button>
+            </div>
+            <div class="setting-row">
               <div class="setting-info"><strong>Backup Library (JSON)</strong><span>Export games, sessions, Quick Launch, notes, achievements &amp; settings</span></div>
-              <button class="btn primary" onclick="exportData('json')">Backup JSON</button>
+              <button class="btn" onclick="exportData('json')">Backup JSON</button>
             </div>
             <div class="setting-row">
               <div class="setting-info"><strong>Export Sessions (CSV)</strong><span>Export session history as a CSV spreadsheet</span></div>
@@ -2324,9 +2570,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <!-- ABOUT -->
           <div id="stab-about" class="settings-pane">
             <div class="setting-row" style="flex-direction:column; align-items:flex-start; gap:8px;">
-              <strong style="font-size:15px;">ChronoPlay PC — v2.5.1</strong>
+              <strong style="font-size:15px;">ChronoPlay PC — v2.6.0</strong>
               <span style="font-size:12.5px; color:var(--muted);">Portable frosted-glass PC game launcher with automatic playtime tracking, Quick Launch pinning, Config Vault backups, personal achievements, and game notes.</span>
-              <div style="font-size:12px; color:var(--dim);">Update status: Running latest local build (v2.5.1)</div>
+              <div style="font-size:12px; color:var(--dim);">Update status: Running latest local build (v2.6.0)</div>
               <button class="btn ghost-sm" onclick="askOpenGithub()">Made by KingPlutoRequiem &rarr; GitHub</button>
             </div>
           </div>
@@ -2355,7 +2601,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
     </section>
 
-    <div class="panel-section-head"><span>Statistics</span></div>
+    <div class="panel-section-head">
+      <span>Statistics</span>
+      <button class="btn ghost-sm" style="padding:2px 8px; font-size:10px; text-transform:none; letter-spacing:0;" onclick="exportData('html')" title="Export shareable HTML stats card for friends">Share HTML</button>
+    </div>
     <section class="stats-trio">
       <div class="kpi-mini">
         <div class="kpi-label">Total</div>
@@ -2370,6 +2619,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="kpi-val" id="kpiToday" style="color:var(--green);">0 (0m)</div>
       </div>
     </section>
+
+    <div id="perfCard" class="perf-widget">
+      <div class="panel-section-head"><span>Live Hardware</span><span id="perfGpuName" style="font-size:9.5px; color:var(--dim); max-width:130px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></span></div>
+      <div class="perf-grid">
+        <div class="perf-cell"><div class="perf-k">CPU</div><div class="perf-v" id="perfCpu">0%</div></div>
+        <div class="perf-cell"><div class="perf-k">GPU</div><div class="perf-v" id="perfGpu">—</div></div>
+        <div class="perf-cell"><div class="perf-k">RAM</div><div class="perf-v" id="perfRam">0%</div></div>
+      </div>
+    </div>
 
     <div class="panel-section-head"><span>Most Played</span></div>
     <div id="mostPlayedCard" class="most-played-card" onclick="openMostPlayedDetails()">
@@ -2391,7 +2649,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </aside>
 </div>
 
-<div id="toast" class="toast"></div>
+<div id="toast" class="toast"><span id="toastMsg"></span><button id="toastUndoBtn" class="toast-undo" style="display:none;" onclick="undoLastAction()">Undo</button></div>
 
 <!-- RIGHT-CLICK GAME CONTEXT MENU -->
 <div id="gameContextMenu" class="ctx-menu" onclick="event.stopPropagation()"></div>
@@ -2508,28 +2766,45 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<!-- SETTINGS SYNC / CONFIG VAULT MODAL -->
+<!-- SAVE & CONFIG BACKUP MANAGER MODAL -->
 <div id="vaultBackdrop" class="modal-backdrop">
-  <div class="modal" style="max-width:500px;">
-    <h3 id="vaultTitle" style="font-size:16px;">Settings Sync &amp; Config Vault</h3>
-    <p style="font-size:12px; color:var(--muted);">Link keybinding files, graphics .ini/.cfg presets, or controller profile folders to back them up inside ChronoPlay's portable vault.</p>
+  <div class="modal" style="max-width:560px;">
+    <h3 id="vaultTitle" style="font-size:16px;">Save &amp; Config Backup Manager</h3>
+    <p style="font-size:12px; color:var(--muted);">Link game save folders, graphics .ini/.cfg presets, or controller profiles to maintain timestamped backup history inside ChronoPlay.</p>
     <div id="vaultLastBackup" style="font-size:11.5px; color:var(--green);"></div>
 
-    <div class="field-label">Linked Config Files &amp; Folders</div>
+    <div class="field-label">Linked Save Folders &amp; Config Files</div>
     <div id="vaultPathList" style="display:flex; flex-direction:column; gap:6px;"></div>
 
     <div style="display:flex; gap:8px;">
-      <button class="btn" style="flex:1;" onclick="addVaultTarget('file')">+ Link Config File</button>
-      <button class="btn" style="flex:1;" onclick="addVaultTarget('folder')">+ Link Config Folder</button>
+      <button class="btn" style="flex:1;" onclick="addVaultTarget('file')">+ Link File</button>
+      <button class="btn" style="flex:1;" onclick="addVaultTarget('folder')">+ Link Save Folder</button>
     </div>
 
-    <div style="display:flex; gap:8px; margin-top:4px;">
-      <button class="btn primary" style="flex:1;" onclick="runVaultAction('backup')">&#8679; Backup Now</button>
-      <button class="btn" style="flex:1;" onclick="runVaultAction('restore')">&#8681; Restore Snapshot</button>
+    <div class="field-label" style="margin-top:4px;">Create New Backup Snapshot</div>
+    <div class="input-row">
+      <input id="vaultBackupLabel" placeholder="Optional label (e.g., Before Final Boss, Clean Mod Setup)..." />
+      <button class="btn primary" style="flex-shrink:0;" onclick="runVaultAction('backup')">&#8679; Backup Now</button>
     </div>
 
-    <div style="display:flex; justify-content:flex-end; margin-top:4px;">
+    <div class="field-label" style="margin-top:4px;">Backup History</div>
+    <div id="vaultHistoryList" style="display:flex; flex-direction:column; gap:6px; max-height:190px; overflow-y:auto;"></div>
+
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-top:4px;">
+      <button class="btn ghost-sm" onclick="runVaultAction('restore')">Restore Latest</button>
       <button class="btn ghost-sm" onclick="document.getElementById('vaultBackdrop').style.display='none'">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- DUPLICATE GAMES MODAL -->
+<div id="dupBackdrop" class="modal-backdrop">
+  <div class="modal" style="max-width:560px;">
+    <h3 style="font-size:16px;">Duplicate Game Detection</h3>
+    <p style="font-size:12.5px; color:var(--muted);">Merge duplicate entries into one game while keeping combined playtime, sessions, mods, and notes.</p>
+    <div id="dupList" style="display:flex; flex-direction:column; gap:10px; max-height:360px; overflow-y:auto;"></div>
+    <div style="display:flex; justify-content:flex-end; margin-top:6px;">
+      <button class="btn primary" onclick="document.getElementById('dupBackdrop').style.display='none'">Done</button>
     </div>
   </div>
 </div>
@@ -2577,12 +2852,22 @@ let lastFilteredIds = [];
 let cardClickTimer = null;
 let ctxTargetGameId = null;
 let draggedQlId = null;
+let selectModeActive = false;
+let activeNoteTab = 'general';
+let timelineRange = '7d';
+let toastTimer = null;
 
-function showToast(msg) {
+function showToast(msg, canUndo = false) {
   const t = document.getElementById('toast');
-  t.textContent = msg;
+  const m = document.getElementById('toastMsg');
+  const u = document.getElementById('toastUndoBtn');
+  m.textContent = msg;
+  const showUndo = Boolean(canUndo && appState.undoAvailable);
+  u.style.display = showUndo ? 'inline-flex' : 'none';
+  t.classList.toggle('has-undo', showUndo);
   t.classList.add('show');
-  setTimeout(() => t.classList.remove('show'), 3400);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), showUndo ? 5200 : 3400);
 }
 
 function esc(str) {
@@ -2642,7 +2927,9 @@ function getSettings() {
     runOnStartup: false,
     minimizeToTray: false,
     performanceMode: true,
-    autoMinimizeOnLaunch: false
+    autoMinimizeOnLaunch: false,
+    offlineMode: false,
+    showPerfMonitor: false
   }, (appState.data && appState.data.settings) || {});
 }
 
@@ -2747,6 +3034,33 @@ function toggleBoolSetting(key) {
 
 let lastStateSig = '';
 
+function updatePerfWidgetUI() {
+  const card = document.getElementById('perfCard');
+  const s = getSettings();
+  const p = appState.perf;
+  if (!card || !s.showPerfMonitor || !p) {
+    if (card) card.classList.remove('open');
+    return;
+  }
+  card.classList.add('open');
+  document.getElementById('perfCpu').textContent = `${Math.round(p.cpu || 0)}%`;
+  document.getElementById('perfRam').textContent = `${Math.round(p.ramPct || 0)}%`;
+  document.getElementById('perfRam').title = `${p.ramUsedGb} / ${p.ramTotalGb} GB`;
+  const gpuEl = document.getElementById('perfGpu');
+  gpuEl.textContent = p.gpuUtil !== null && p.gpuUtil !== undefined ? `${p.gpuUtil}%` : 'N/A';
+  gpuEl.title = (p.vramUsedMb !== null && p.vramTotalMb) ? `VRAM: ${p.vramUsedMb} / ${p.vramTotalMb} MB` : 'GPU utilization';
+  document.getElementById('perfGpuName').textContent = p.gpuName ? p.gpuName.replace('NVIDIA GeForce ', '') : '';
+}
+
+function updateUndoUI() {
+  const btn = document.getElementById('btnUndoSide');
+  if (!btn) return;
+  const avail = Boolean(appState.undoAvailable);
+  btn.disabled = !avail;
+  btn.style.opacity = avail ? '1' : '0.42';
+  btn.title = avail ? `Undo: ${appState.undoLabel} (Ctrl+Z)` : 'Nothing to undo (Ctrl+Z)';
+}
+
 async function refresh(force = false) {
   if (!force && document.hidden) return;
   try {
@@ -2757,6 +3071,9 @@ async function refresh(force = false) {
     const activeId = live.activeGame ? live.activeGame.id : '';
     const gamingSaver = Boolean(s.performanceMode !== false && live.activeGame && !live.isPaused);
     document.body.classList.toggle('perf-saver', gamingSaver);
+
+    updatePerfWidgetUI();
+    updateUndoUI();
 
     if (!defaultSortApplied && appState.data && appState.data.settings && appState.data.settings.defaultSort) {
       currentSort = appState.data.settings.defaultSort;
@@ -2779,6 +3096,7 @@ async function refresh(force = false) {
     if (selectedGameId) updateDetailsLiveParts();
     if (document.getElementById('scanBackdrop').style.display === 'grid') renderScanFolders();
     if (document.getElementById('settingsView').classList.contains('open')) renderSettingsUI();
+    if (document.getElementById('timelineView').classList.contains('open')) renderTimelineView();
   } catch (e) {}
 }
 
@@ -2947,11 +3265,23 @@ function renderFromCache() {
     }
   }
 
-  // Toolbar icons state & sort active markers
+  // Toolbar icons state & sort active markers & broken shortcut alert
   const stFilter = document.getElementById('statusFilter').value;
   const gnFilter = document.getElementById('genreFilter').value;
   document.getElementById('btnFilterPop').classList.toggle('has-filter', stFilter !== 'all' || gnFilter !== 'all');
+  document.getElementById('btnSelectMode').classList.toggle('active', selectModeActive);
   document.querySelectorAll('#sortPopover .pop-option').forEach(b => b.classList.toggle('active', b.dataset.sort === currentSort));
+
+  const missingGames = allGames.filter(g => g.exeMissing);
+  const brokenBadge = document.getElementById('brokenWarnBadge');
+  if (brokenBadge) {
+    if (missingGames.length > 0) {
+      brokenBadge.style.display = 'inline-flex';
+      brokenBadge.textContent = `! ${missingGames.length} Broken Shortcut${missingGames.length === 1 ? '' : 's'}`;
+    } else {
+      brokenBadge.style.display = 'none';
+    }
+  }
 
   const viewMode = s.viewMode || 'grid';
   document.getElementById('viewToggleIcon').innerHTML = viewMode === 'grid'
@@ -3219,7 +3549,11 @@ function openMostPlayedDetails() {
  * ========================================== */
 function openGameDetails(gameId, scrollTarget = null) {
   selectedGameId = gameId;
+  activeNoteTab = 'general';
   document.getElementById('settingsView').classList.remove('open');
+  document.getElementById('timelineView').classList.remove('open');
+  const tnb = document.getElementById('btnNavTimeline');
+  if (tnb) tnb.classList.remove('active');
   document.getElementById('libraryView').style.display = 'none';
   const dv = document.getElementById('gameDetailsView');
   dv.classList.add('open');
@@ -3236,6 +3570,9 @@ function closeGameDetails() {
   selectedGameId = null;
   document.getElementById('gameDetailsView').classList.remove('open');
   document.getElementById('settingsView').classList.remove('open');
+  document.getElementById('timelineView').classList.remove('open');
+  const tnb = document.getElementById('btnNavTimeline');
+  if (tnb) tnb.classList.remove('active');
   document.getElementById('libraryView').style.display = 'flex';
 }
 
@@ -3287,7 +3624,7 @@ function renderDetailsView() {
     <div class="details-topbar">
       <button class="btn ghost-sm" onclick="closeGameDetails()">&larr; Back to Library</button>
       <div style="display:flex; gap:7px;">
-        <button class="btn ghost-sm" onclick="openVault('${g.id}')">&#128190; Config Vault</button>
+        <button class="btn ghost-sm" onclick="openVault('${g.id}')">&#128190; Saves &amp; Configs</button>
         <button class="btn ghost-sm" onclick="editGame('${g.id}')">&#9998; Edit Game</button>
         <button class="btn danger" style="padding:5px 10px; font-size:11.5px;" onclick="removeGameFromDetails('${g.id}')">Remove from Library</button>
       </div>
@@ -3345,13 +3682,43 @@ function renderDetailsView() {
 
         <div class="details-panel">
           <h4>
-            <span>Game Notes</span>
+            <span>Personal Game Notes</span>
             <span style="display:flex; gap:6px;">
-              <button class="btn ghost-sm" onclick="scanGameOnline('${g.id}', true, true)" title="Scan Steam & PCGamingWiki for overview, save/config paths & HD artwork">&#127760; Scan Online</button>
+              <button id="btnScanNotesOnline" class="btn ghost-sm" onclick="scanGameOnline('${g.id}', true, true)" title="Scan Steam & PCGamingWiki for overview, save/config paths & HD artwork">&#127760; Scan Online</button>
               <button class="btn ghost-sm" onclick="saveDetailNotes('${g.id}')">Save Notes</button>
             </span>
           </h4>
-          <textarea id="detNotes" class="notes-box" placeholder="Store keybinds, graphics settings, save locations, or mod info...">${esc(g.notes || '')}</textarea>
+          <div class="note-tabs">
+            <button class="note-tab-btn ${activeNoteTab === 'general' ? 'active' : ''}" onclick="switchNoteTab('${g.id}', 'general')">General / Overview</button>
+            <button class="note-tab-btn ${activeNoteTab === 'builds' ? 'active' : ''}" onclick="switchNoteTab('${g.id}', 'builds')">Builds</button>
+            <button class="note-tab-btn ${activeNoteTab === 'tips' ? 'active' : ''}" onclick="switchNoteTab('${g.id}', 'tips')">Tips &amp; Reminders</button>
+            <button class="note-tab-btn ${activeNoteTab === 'story' ? 'active' : ''}" onclick="switchNoteTab('${g.id}', 'story')">Story Notes</button>
+          </div>
+          <textarea id="detNotes" class="notes-box" placeholder="Store builds, keybinds, tips, reminders, save paths, or story notes...">${esc((g.noteTabs && g.noteTabs[activeNoteTab] !== undefined) ? g.noteTabs[activeNoteTab] : (activeNoteTab === 'general' ? (g.notes || '') : ''))}</textarea>
+        </div>
+
+        <div class="details-panel">
+          <h4>
+            <span>Mod Shortcuts &amp; Folders</span>
+            <span style="display:flex; gap:5px;">
+              <button class="btn ghost-sm" style="padding:3px 7px; font-size:11px;" onclick="addModLink('${g.id}', 'folder')">+ Mod Folder</button>
+              <button class="btn ghost-sm" style="padding:3px 7px; font-size:11px;" onclick="addModLink('${g.id}', 'exe')">+ Mod Manager</button>
+              <button class="btn ghost-sm" style="padding:3px 7px; font-size:11px;" onclick="addModLink('${g.id}', 'url')">+ URL</button>
+            </span>
+          </h4>
+          <div style="display:flex; flex-direction:column; gap:6px;">
+            ${(g.modLinks && g.modLinks.length) ? g.modLinks.map(m => `
+              <div class="mod-row">
+                <div style="min-width:0; flex:1;">
+                  <div style="font-size:12.5px; font-weight:600; color:var(--text-strong); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(m.name)}</div>
+                  <div style="font-size:10.5px; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${esc(m.path)}">[${esc((m.kind || 'exe').toUpperCase())}] ${esc(m.path)}</div>
+                </div>
+                <div style="display:flex; gap:5px; flex-shrink:0;">
+                  <button class="btn ghost-sm" style="padding:3px 9px; font-size:11px;" onclick="launchModLink('${g.id}', '${m.id}')">${m.kind === 'folder' ? 'Open' : 'Launch'}</button>
+                  <button class="btn ghost-sm" style="padding:3px 7px; font-size:11px;" onclick="deleteModLink('${g.id}', '${m.id}')">&#10005;</button>
+                </div>
+              </div>`).join('') : '<span style="font-size:12px; color:var(--dim);">Link Vortex/MO2, mod folders, Nexus Mods pages, or custom mod tools.</span>'}
+          </div>
         </div>
 
         <div class="details-panel">
@@ -3427,6 +3794,9 @@ function selectCollection(col) {
   selectedCollection = col;
   if (selectedGameId) closeGameDetails();
   document.getElementById('settingsView').classList.remove('open');
+  document.getElementById('timelineView').classList.remove('open');
+  const tnb = document.getElementById('btnNavTimeline');
+  if (tnb) tnb.classList.remove('active');
   document.getElementById('libraryView').style.display = 'flex';
   renderFromCache();
 }
@@ -3484,18 +3854,92 @@ async function saveDetailLaunchArgs(gameId) {
   refresh();
 }
 
+function switchNoteTab(gameId, tabKey) {
+  const g = (appState.data.games || []).find(x => x.id === gameId);
+  const ta = document.getElementById('detNotes');
+  if (g && ta) {
+    g.noteTabs = g.noteTabs || { general: g.notes || '', builds: '', tips: '', story: '' };
+    g.noteTabs[activeNoteTab] = ta.value;
+    if (activeNoteTab === 'general') g.notes = ta.value;
+  }
+  activeNoteTab = tabKey;
+  renderDetailsView();
+  const scanBtn = document.getElementById('btnScanNotesOnline');
+  if (scanBtn) scanBtn.style.display = tabKey === 'general' ? 'inline-flex' : 'none';
+}
+
 async function saveDetailNotes(gameId) {
-  const notes = document.getElementById('detNotes').value;
+  const g = (appState.data.games || []).find(x => x.id === gameId);
+  const val = document.getElementById('detNotes').value;
+  const noteTabs = Object.assign({ general: g ? (g.notes || '') : '', builds: '', tips: '', story: '' }, (g && g.noteTabs) || {});
+  noteTabs[activeNoteTab] = val;
   await fetch('/api/save-game-extras', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ gameId, notes })
+    body: JSON.stringify({ gameId, noteTabs })
   });
-  showToast('Saved game notes');
-  refresh();
+  await refresh(true);
+  showToast('Saved game notes', true);
+}
+
+async function addModLink(gameId, kind) {
+  let path = '';
+  let name = '';
+  if (kind === 'url') {
+    path = prompt('Enter mod page or nexus URL (e.g., https://nexusmods.com/...):');
+    if (!path || !path.trim()) return;
+    name = prompt('Shortcut label (e.g., Nexus Mods Page):', 'Nexus Mods') || 'Mod Link';
+  } else {
+    const res = await fetch('/api/mod-pick', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind })
+    });
+    const out = await res.json();
+    if (!out.ok || !out.path) return;
+    path = out.path;
+    name = prompt('Shortcut name:', out.suggestedName || (kind === 'folder' ? 'Mods Folder' : 'Mod Manager')) || out.suggestedName || 'Mod Shortcut';
+  }
+  let args = '';
+  if (kind === 'exe') {
+    args = prompt('Optional launch arguments (leave blank if none):', '') || '';
+  }
+  await fetch('/api/mod-save', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ gameId, action: 'add', name: name.trim(), path: path.trim(), args: args.trim(), kind })
+  });
+  await refresh(true);
+  if (selectedGameId === gameId) renderDetailsView();
+  showToast(`Added "${name.trim()}"`, true);
+}
+
+async function launchModLink(gameId, modId) {
+  const res = await fetch('/api/mod-launch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ gameId, modId })
+  });
+  const out = await res.json();
+  if (!out.ok) showToast(out.error || 'Could not launch mod shortcut');
+}
+
+async function deleteModLink(gameId, modId) {
+  await fetch('/api/mod-save', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ gameId, action: 'delete', modId })
+  });
+  await refresh(true);
+  if (selectedGameId === gameId) renderDetailsView();
+  showToast('Removed mod shortcut', true);
 }
 
 async function scanGameOnline(gameId, updateArt = true, updateNotes = true) {
+  if (getSettings().offlineMode) {
+    showToast('Offline Mode is enabled in Settings → Library.');
+    return;
+  }
   const g = (appState.data.games || []).find(x => x.id === gameId);
   if (!g) return;
   const doScan = async () => {
@@ -3506,16 +3950,17 @@ async function scanGameOnline(gameId, updateArt = true, updateNotes = true) {
       body: JSON.stringify({ gameId, updateArt, updateNotes })
     });
     const out = await res.json();
-    await refresh();
+    await refresh(true);
     if (selectedGameId === gameId) renderDetailsView();
-    showToast(out.ok ? (updateNotes ? 'Updated game notes & HD artwork!' : 'Updated high-res artwork!') : 'No newer online metadata found.');
+    if (out.offline) showToast('Offline Mode is active.');
+    else showToast(out.ok ? (updateNotes ? 'Updated game notes & HD artwork!' : 'Updated high-res artwork!') : 'No newer online metadata found.');
   };
   const notesBox = document.getElementById('detNotes');
-  if (updateNotes && notesBox && notesBox.value.trim()) {
+  if (updateNotes && activeNoteTab === 'general' && notesBox && notesBox.value.trim()) {
     openConfirmModal(
-      'Replace Existing Notes?',
-      `Replace current notes for "${g.title}" with freshly scanned online notes (overview, config & save locations)?`,
-      'Your existing note text will be overwritten if you continue.',
+      'Replace General Notes?',
+      `Replace General notes for "${g.title}" with freshly scanned online notes (overview, config & save locations)?`,
+      'Your Builds, Tips, and Story tabs will not be touched.',
       'Scan & Replace',
       doScan,
       'warn'
@@ -3950,8 +4395,8 @@ async function executeDeleteGame(gameId) {
     closeGameDetails();
   }
   if (out.ok) {
-    showToast(`Removed "${out.title}" from library`);
-    refresh();
+    await refresh(true);
+    showToast(`Removed "${out.title}" from library`, true);
   } else {
     showToast(out.error || 'Failed to delete game');
   }
@@ -3961,8 +4406,8 @@ async function executeClearSessions() {
   const res = await fetch('/api/clear-sessions', { method: 'POST' });
   const out = await res.json();
   if (out.ok) {
-    showToast('Cleared session history and playtime counters.');
-    await refresh();
+    await refresh(true);
+    showToast('Cleared session history and playtime counters.', true);
   }
 }
 
@@ -3973,8 +4418,8 @@ async function executeResetAll() {
     selectedIds.clear();
     selectedCollection = 'ALL';
     if (selectedGameId) closeGameDetails();
-    showToast('All library data has been reset.');
-    await refresh();
+    await refresh(true);
+    showToast('All library data has been reset.', true);
   }
 }
 
@@ -4026,29 +4471,54 @@ async function saveNewGame() {
     })
   });
   closeModal();
-  showToast(`Saved ${title}!`);
-  await refresh();
+  await refresh(true);
+  showToast(`Saved ${title}!`, true);
   if (selectedGameId) renderDetailsView();
 }
 
-// SETTINGS SYNC / CONFIG VAULT
+// SAVE & CONFIG BACKUP MANAGER
 function openVault(gameId) {
   activeVaultGameId = gameId;
+  const lbl = document.getElementById('vaultBackupLabel');
+  if (lbl) lbl.value = '';
   renderVaultModal();
   document.getElementById('vaultBackdrop').style.display = 'grid';
+}
+
+function fmtBytesShort(b) {
+  b = Number(b || 0);
+  if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
+  if (b >= 1024) return Math.round(b / 1024) + ' KB';
+  return b + ' B';
 }
 
 function renderVaultModal() {
   const g = (appState.data.games || []).find(x => x.id === activeVaultGameId);
   if (!g) return;
-  document.getElementById('vaultTitle').textContent = `Config Vault — ${g.title}`;
-  document.getElementById('vaultLastBackup').textContent = g.lastBackup ? `Last snapshot: ${g.lastBackup}` : 'No snapshot saved yet';
+  document.getElementById('vaultTitle').textContent = `Save & Config Backup — ${g.title}`;
+  document.getElementById('vaultLastBackup').textContent = g.lastBackup ? `Last backup: ${g.lastBackup}` : 'No backup created yet';
   const paths = g.configPaths || [];
   document.getElementById('vaultPathList').innerHTML = paths.length ? paths.map((p, i) => `
     <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; background:var(--pill-bg); padding:7px 10px; border-radius:8px; font-size:11.5px;">
-      <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${p}">${p}</span>
+      <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(p)}">${esc(p)}</span>
       <button class="btn ghost-sm" style="padding:2px 7px;" onclick="removeVaultPath(${i})">&#10005;</button>
-    </div>`).join('') : '<p style="font-size:12px; color:var(--dim);">No keybinding or graphics config files linked yet.</p>';
+    </div>`).join('') : '<p style="font-size:12px; color:var(--dim);">No save folders or config files linked yet.</p>';
+
+  const hist = g.backupHistory || [];
+  const histEl = document.getElementById('vaultHistoryList');
+  if (histEl) {
+    histEl.innerHTML = hist.length ? hist.map(h => `
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; background:var(--glass-card); border:1px solid var(--border-glass); padding:7px 10px; border-radius:9px;">
+        <div style="min-width:0; flex:1;">
+          <div style="font-size:12px; font-weight:600; color:var(--text-strong); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(h.label || 'Backup')}</div>
+          <div style="font-size:10.5px; color:var(--dim);">${esc(h.timestamp)} &bull; ${h.fileCount} item(s) &bull; ${fmtBytesShort(h.sizeBytes)}</div>
+        </div>
+        <div style="display:flex; gap:5px; flex-shrink:0;">
+          <button class="btn ghost-sm" style="padding:3px 8px; font-size:11px;" onclick="runVaultAction('restore', '${h.id}')">Restore</button>
+          <button class="btn ghost-sm" style="padding:3px 7px; font-size:11px;" onclick="runVaultAction('delete-backup', '${h.id}')">&#10005;</button>
+        </div>
+      </div>`).join('') : '<span style="font-size:11.5px; color:var(--dim);">No backup snapshots yet. Link save/config paths and click Backup Now.</span>';
+  }
 }
 
 async function addVaultTarget(kind) {
@@ -4059,7 +4529,7 @@ async function addVaultTarget(kind) {
   });
   const out = await res.json();
   if (out.ok) {
-    await refresh();
+    await refresh(true);
     renderVaultModal();
   }
 }
@@ -4070,20 +4540,23 @@ async function removeVaultPath(index) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ gameId: activeVaultGameId, index })
   });
-  await refresh();
+  await refresh(true);
   renderVaultModal();
 }
 
-async function runVaultAction(action) {
+async function runVaultAction(action, backupId = '') {
+  const lblEl = document.getElementById('vaultBackupLabel');
+  const label = (action === 'backup' && lblEl) ? lblEl.value.trim() : '';
   const res = await fetch('/api/vault-sync', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ gameId: activeVaultGameId, action })
+    body: JSON.stringify({ gameId: activeVaultGameId, action, backupId, label })
   });
   const out = await res.json();
-  showToast(out.message);
-  await refresh();
+  if (action === 'backup' && out.ok && lblEl) lblEl.value = '';
+  await refresh(true);
   renderVaultModal();
+  showToast(out.message);
 }
 
 async function exportData(format) {
@@ -4121,6 +4594,9 @@ function openSettings(tab = 'appearance') {
   closePopovers();
   selectedGameId = null;
   document.getElementById('gameDetailsView').classList.remove('open');
+  document.getElementById('timelineView').classList.remove('open');
+  const tnb = document.getElementById('btnNavTimeline');
+  if (tnb) tnb.classList.remove('active');
   document.getElementById('libraryView').style.display = 'none';
   document.getElementById('settingsView').classList.add('open');
   switchSettingsTab(tab);
@@ -4158,10 +4634,14 @@ function renderSettingsUI() {
   document.getElementById('setViewMode').value = s.viewMode || 'grid';
   document.getElementById('setDefaultSort').value = s.defaultSort || 'recent';
   document.getElementById('setAutoMetaBtn').textContent = s.autoFetchMeta ? 'ON' : 'OFF';
+  document.getElementById('setOfflineBtn').textContent = s.offlineMode ? 'ON' : 'OFF';
+  const missingCnt = (appState.data.games || []).filter(g => g.launchPath && g.exeMissing).length;
+  document.getElementById('setBrokenBtn').textContent = `Check Missing (${missingCnt})`;
 
   document.getElementById('setTrackingBtn').textContent = s.trackingEnabled !== false ? 'ON' : 'OFF';
   document.getElementById('setBlurBtn').textContent = appState.live.pauseOnBlur ? 'ON' : 'OFF';
   document.getElementById('setMinSession').value = String(s.minSessionSeconds || 5);
+  document.getElementById('setPerfDashBtn').textContent = s.showPerfMonitor ? 'ON' : 'OFF';
 
   document.getElementById('setDefaultArgs').value = s.defaultLaunchArgs || '';
   document.getElementById('setShortcutsBtn').textContent = s.quickShortcuts ? 'ON' : 'OFF';
@@ -4294,9 +4774,9 @@ function qlDragEnd(evt) {
   if (evt.currentTarget) evt.currentTarget.classList.remove('dragging');
 }
 
-// Card Single-Click vs Double-Click & Bulk Selection
+// Card Single-Click vs Double-Click & Bulk Selection & Random Picker
 function handleCardClick(evt, gameId) {
-  if (evt.ctrlKey || evt.metaKey || selectedIds.size > 0) {
+  if (selectModeActive || evt.ctrlKey || evt.metaKey || selectedIds.size > 0) {
     evt.stopPropagation();
     if (selectedIds.has(gameId)) selectedIds.delete(gameId);
     else selectedIds.add(gameId);
@@ -4318,6 +4798,34 @@ function handleCardDblClick(evt, gameId) {
   else locateGame(gameId);
 }
 
+function toggleSelectMode() {
+  selectModeActive = !selectModeActive;
+  if (!selectModeActive) selectedIds.clear();
+  renderFromCache();
+  showToast(selectModeActive ? 'Multi-select active: click games to select' : 'Multi-select off');
+}
+
+function pickRandomGame() {
+  const games = (appState.data.games || []).filter(g => lastFilteredIds.includes(g.id));
+  if (!games.length) {
+    showToast('No games in current view to pick from.');
+    return;
+  }
+  const playable = games.filter(g => g.launchPath && !g.exeMissing);
+  const pool = playable.length ? playable : games;
+  const picked = pool[Math.floor(Math.random() * pool.length)];
+  openGameDetails(picked.id);
+  showToast(`Random pick: ${picked.title}!`);
+}
+
+function filterToBroken() {
+  closeTimeline();
+  if (selectedGameId) closeGameDetails();
+  document.getElementById('statusFilter').value = 'missing';
+  selectedCollection = 'ALL';
+  renderFromCache();
+}
+
 function updateBulkBar() {
   const bar = document.getElementById('bulkBar');
   const validIds = new Set((appState.data.games || []).map(g => g.id));
@@ -4331,24 +4839,32 @@ function updateBulkBar() {
 }
 
 function clearSelection() {
-  if (selectedIds.size === 0) return;
+  selectModeActive = false;
+  if (selectedIds.size === 0) {
+    renderFromCache();
+    return;
+  }
   selectedIds.clear();
   renderFromCache();
 }
 
-async function bulkAction(action, category = '') {
+async function bulkAction(action, category = '', extra = {}) {
   const gameIds = [...selectedIds];
   if (!gameIds.length) return;
   const res = await fetch('/api/bulk-action', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action, gameIds, category })
+    body: JSON.stringify(Object.assign({ action, gameIds, category }, extra))
   });
   const out = await res.json();
   if (out.ok) {
     if (action === 'remove') selectedIds.clear();
-    showToast(action === 'pin' ? `Pinned ${out.count} game(s) to Quick Launch` : action === 'remove' ? `Removed ${out.count} game(s)` : `Updated ${out.count} game(s)`);
-    await refresh();
+    await refresh(true);
+    const lbl = action === 'pin' ? `Pinned ${out.count} game(s) to Quick Launch`
+      : action === 'remove' ? `Removed ${out.count} game(s)`
+      : action === 'move-category' ? `Moved ${out.count} game(s) to "${category}"`
+      : `Updated ${out.count} game(s)`;
+    showToast(lbl, true);
   }
 }
 
@@ -4356,6 +4872,213 @@ function bulkAddCategory() {
   const cat = prompt('Category name to add to selected games:');
   if (!cat || !cat.trim()) return;
   bulkAction('add-category', cat.trim());
+}
+
+function bulkMoveCategory() {
+  const cat = prompt('Move selected games to category (replaces existing categories):');
+  if (!cat || !cat.trim()) return;
+  bulkAction('move-category', cat.trim());
+}
+
+function bulkEditProps() {
+  const genre = prompt('New Genre for selected games (leave blank to keep existing):');
+  if (genre === null) return;
+  const args = prompt('New Launch Arguments for selected games (leave blank to skip):');
+  const payload = {};
+  if (genre.trim()) payload.genre = genre.trim();
+  if (args !== null && args.trim()) payload.launchArgs = args.trim();
+  if (!Object.keys(payload).length) return;
+  bulkAction('bulk-edit', '', payload);
+}
+
+// Undo & Duplicate Detection & Gaming Timeline
+async function undoLastAction() {
+  const res = await fetch('/api/undo', { method: 'POST' });
+  const out = await res.json();
+  if (out.ok) {
+    await refresh(true);
+    if (selectedGameId) renderDetailsView();
+    showToast(`Undid: ${out.label}`);
+  } else {
+    showToast(out.error || 'Nothing to undo');
+  }
+}
+
+async function findDuplicatesModal() {
+  const res = await fetch('/api/find-duplicates', { method: 'POST' });
+  const out = await res.json();
+  const listEl = document.getElementById('dupList');
+  if (!out.groups || out.groups.length === 0) {
+    listEl.innerHTML = '<p style="font-size:13px; color:var(--green);">No duplicate games detected in your library!</p>';
+  } else {
+    listEl.innerHTML = out.groups.map(grp => {
+      const sorted = [...grp].sort((a, b) => (b.totalSeconds || 0) - (a.totalSeconds || 0));
+      const keep = sorted[0];
+      const allIds = sorted.map(x => x.id);
+      const rows = sorted.map((g, idx) => `
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:12px;">
+          <span style="min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${idx === 0 ? '&#9733; ' : ''}${esc(g.title)} <span style="color:var(--dim);">(${esc(g.exeName || 'no exe')})</span></span>
+          <span style="color:var(--accent); flex-shrink:0;">${fmtHumanDur(g.totalSeconds || 0)}</span>
+        </div>`).join('');
+      return `
+        <div class="scan-item">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <strong style="font-size:13px;">${esc(keep.title)} (${grp.length} entries)</strong>
+            <button class="btn primary" style="padding:4px 10px; font-size:11.5px;" onclick='mergeDuplicateGroup(${JSON.stringify(keep.id)}, ${JSON.stringify(allIds)})'>Merge Into Top</button>
+          </div>
+          ${rows}
+        </div>`;
+    }).join('');
+  }
+  document.getElementById('dupBackdrop').style.display = 'grid';
+}
+
+async function mergeDuplicateGroup(keepId, allIds) {
+  const res = await fetch('/api/merge-duplicates', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ keepId, mergeIds: allIds })
+  });
+  const out = await res.json();
+  if (out.ok) {
+    await refresh(true);
+    findDuplicatesModal();
+    showToast('Merged duplicate entries!', true);
+  }
+}
+
+function openTimeline(range = timelineRange) {
+  timelineRange = range || '7d';
+  closePopovers();
+  selectedGameId = null;
+  document.getElementById('gameDetailsView').classList.remove('open');
+  document.getElementById('settingsView').classList.remove('open');
+  document.getElementById('libraryView').style.display = 'none';
+  document.getElementById('timelineView').classList.add('open');
+  const tnb = document.getElementById('btnNavTimeline');
+  if (tnb) tnb.classList.add('active');
+  renderTimelineView();
+}
+
+function closeTimeline() {
+  document.getElementById('timelineView').classList.remove('open');
+  const tnb = document.getElementById('btnNavTimeline');
+  if (tnb) tnb.classList.remove('active');
+  if (!selectedGameId && !document.getElementById('settingsView').classList.contains('open')) {
+    document.getElementById('libraryView').style.display = 'flex';
+  }
+}
+
+function setTimelineRange(r) {
+  timelineRange = r;
+  renderTimelineView();
+}
+
+function renderTimelineView() {
+  const tv = document.getElementById('timelineView');
+  if (!tv) return;
+  const games = appState.data.games || [];
+  const sessions = appState.data.sessions || [];
+  const gameMap = {};
+  games.forEach(g => { gameMap[g.id] = g; });
+
+  const nowMs = Date.now();
+  const cutoffMs = timelineRange === '7d' ? nowMs - 7 * 86400000
+    : timelineRange === '30d' ? nowMs - 30 * 86400000
+    : timelineRange === '365d' ? nowMs - 365 * 86400000
+    : 0;
+
+  const filteredSess = sessions.filter(s => {
+    const t = new Date(s.startTime).getTime() || 0;
+    return t >= cutoffMs;
+  });
+
+  const perGame = {};
+  const activeDaySet = new Set();
+  const grouped = {};
+  let totalSec = 0;
+
+  filteredSess.forEach(s => {
+    const sec = Number(s.durationSeconds || 0);
+    totalSec += sec;
+    const gid = s.gameId || 'unknown';
+    if (!perGame[gid]) perGame[gid] = { id: gid, title: (gameMap[gid] && gameMap[gid].title) || 'Unknown Game', seconds: 0, count: 0 };
+    perGame[gid].seconds += sec;
+    perGame[gid].count += 1;
+
+    const dt = new Date(s.startTime);
+    const dayKey = isNaN(dt.getTime()) ? 'Unknown Date'
+      : (timelineRange === '365d' || timelineRange === 'all'
+        ? dt.toLocaleDateString(undefined, { month: 'long', year: 'numeric' })
+        : dt.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }));
+    if (!isNaN(dt.getTime())) activeDaySet.add(dt.toDateString());
+    if (!grouped[dayKey]) grouped[dayKey] = [];
+    grouped[dayKey].push(s);
+  });
+
+  const rankedGames = Object.values(perGame).sort((a, b) => b.seconds - a.seconds);
+  const maxGameSec = rankedGames.length ? Math.max(rankedGames[0].seconds, 1) : 1;
+  const topTitle = rankedGames.length ? rankedGames[0].title : '—';
+
+  const tabBtn = (k, label) => `<button class="note-tab-btn ${timelineRange === k ? 'active' : ''}" onclick="setTimelineRange('${k}')">${label}</button>`;
+
+  const gameBreakdownHtml = rankedGames.length ? rankedGames.map(rg => `
+    <div class="tl-game-row" onclick="${gameMap[rg.id] ? `openGameDetails('${rg.id}')` : ''}">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+        <strong style="font-size:13px; color:var(--text-strong); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(rg.title)}</strong>
+        <span style="font-size:12px; font-weight:700; color:var(--accent); flex-shrink:0;">${fmtHumanDur(rg.seconds)} (${rg.count})</span>
+      </div>
+      <div class="tl-track"><div class="tl-fill" style="width:${Math.max(5, Math.round((rg.seconds / maxGameSec) * 100))}%"></div></div>
+    </div>`).join('') : '<span style="font-size:12.5px; color:var(--dim);">No play sessions logged in this period yet.</span>';
+
+  const groupKeys = Object.keys(grouped);
+  const logHtml = groupKeys.length ? groupKeys.map(dk => `
+    <div style="display:flex; flex-direction:column; gap:6px; margin-bottom:10px;">
+      <div style="font-size:11px; font-weight:700; color:var(--dim); text-transform:uppercase; letter-spacing:0.04em;">${esc(dk)}</div>
+      ${grouped[dk].map(sess => {
+        const g = gameMap[sess.gameId];
+        const tStr = new Date(sess.startTime).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+        return `
+          <div class="session-row" onclick="${g ? `openGameDetails('${g.id}')` : ''}">
+            <div style="min-width:0;">
+              <div style="font-weight:600; color:var(--text-strong); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(g ? g.title : 'Unknown Game')}</div>
+              <div style="font-size:10.5px; color:var(--dim);">${tStr}</div>
+            </div>
+            <div class="session-badge">+${fmtHMS(sess.durationSeconds)}</div>
+          </div>`;
+      }).join('')}
+    </div>`).join('') : '<span style="font-size:12.5px; color:var(--dim);">Sessions in this timeframe will appear chronologically here.</span>';
+
+  tv.innerHTML = `
+    <div class="details-topbar">
+      <button class="btn ghost-sm" onclick="closeTimeline()">&larr; Back to Library</button>
+      <h2 style="font-size:16px; color:var(--text-strong);">Gaming Timeline</h2>
+      <div class="timeline-tabs">
+        ${tabBtn('7d', 'Past 7 Days')}
+        ${tabBtn('30d', 'Past 30 Days')}
+        ${tabBtn('365d', 'Past Months')}
+        ${tabBtn('all', 'All Time')}
+      </div>
+    </div>
+
+    <section class="details-stats-bar">
+      <div class="d-stat-box"><div class="d-stat-lbl">Time in Period</div><div class="d-stat-val">${fmtHumanDur(totalSec)}</div></div>
+      <div class="d-stat-box"><div class="d-stat-lbl">Games Played</div><div class="d-stat-val">${rankedGames.length}</div></div>
+      <div class="d-stat-box"><div class="d-stat-lbl">Active Days</div><div class="d-stat-val">${activeDaySet.size}</div></div>
+      <div class="d-stat-box"><div class="d-stat-lbl">Top Game</div><div class="d-stat-val" style="font-size:14px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${esc(topTitle)}">${esc(topTitle)}</div></div>
+    </section>
+
+    <div class="tl-cols">
+      <div class="details-panel">
+        <h4><span>Total Time Played Per Game</span><span style="font-size:11px; color:var(--dim);">${rankedGames.length} game(s)</span></h4>
+        <div style="display:flex; flex-direction:column; gap:8px; max-height:430px; overflow-y:auto;">${gameBreakdownHtml}</div>
+      </div>
+      <div class="details-panel">
+        <h4><span>Activity Timeline</span><span style="font-size:11px; color:var(--dim);">${filteredSess.length} session(s)</span></h4>
+        <div style="max-height:430px; overflow-y:auto; padding-right:2px;">${logHtml}</div>
+      </div>
+    </div>
+  `;
 }
 
 function bulkRemove() {
@@ -4436,9 +5159,13 @@ document.addEventListener('keydown', (e) => {
 
   if (e.ctrlKey && e.key.toLowerCase() === 'f') {
     e.preventDefault();
+    closeTimeline();
     if (document.getElementById('settingsView').classList.contains('open')) closeSettings();
     if (selectedGameId) closeGameDetails();
     document.getElementById('searchBox').focus();
+  } else if (e.ctrlKey && e.key.toLowerCase() === 'z' && !inInput) {
+    e.preventDefault();
+    undoLastAction();
   } else if (e.ctrlKey && e.key.toLowerCase() === 'a' && !inInput) {
     const libVisible = document.getElementById('libraryView').style.display !== 'none';
     if (libVisible && lastFilteredIds.length) {
@@ -4453,7 +5180,9 @@ document.addEventListener('keydown', (e) => {
     else if (document.getElementById('linkBackdrop').style.display === 'grid') closeLinkModal();
     else if (document.getElementById('vaultBackdrop').style.display === 'grid') document.getElementById('vaultBackdrop').style.display = 'none';
     else if (document.getElementById('scanBackdrop').style.display === 'grid') document.getElementById('scanBackdrop').style.display = 'none';
-    else if (selectedIds.size > 0) clearSelection();
+    else if (document.getElementById('dupBackdrop').style.display === 'grid') document.getElementById('dupBackdrop').style.display = 'none';
+    else if (selectedIds.size > 0 || selectModeActive) clearSelection();
+    else if (document.getElementById('timelineView').classList.contains('open')) closeTimeline();
     else if (document.getElementById('settingsView').classList.contains('open')) closeSettings();
     else if (selectedGameId) closeGameDetails();
   } else if (e.altKey && e.key >= '1' && e.key <= '9' && getSettings().quickShortcuts) {
@@ -4484,6 +5213,333 @@ setInterval(() => { refresh(false); }, 3000);
 # ==========================================
 # 7. LOCAL HTTP SERVER & NATIVE WINDOW
 # ==========================================
+def _fmt_hms_py(sec):
+    sec = max(0, int(sec or 0))
+    h = sec // 3600
+    m = (sec % 3600) // 60
+    s = sec % 60
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+def _fmt_human_py(sec):
+    sec = max(0, int(sec or 0))
+    h = sec // 3600
+    m = (sec % 3600) // 60
+    if h > 0:
+        return f"{h}h {m}m"
+    if m > 0:
+        return f"{m}m"
+    return f"{sec}s"
+
+def _safe_share_img(url):
+    u = (url or "").strip()
+    if not u:
+        return ""
+    if u.startswith("http://") or u.startswith("https://"):
+        return u
+    if u.startswith("/assets/"):
+        fpath = os.path.join(ASSETS_DIR, os.path.basename(u))
+        if os.path.isfile(fpath) and os.path.getsize(fpath) <= 450 * 1024:
+            try:
+                ctype, _ = mimetypes.guess_type(fpath)
+                with open(fpath, "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode("ascii")
+                return f"data:{ctype or 'image/png'};base64,{b64}"
+            except Exception:
+                return ""
+    return ""
+
+def generate_shareable_stats_html(data):
+    """Build a self-contained, privacy-safe HTML stats showcase for sharing."""
+    games = data.get("games") or []
+    sessions = data.get("sessions") or []
+    theme = data.get("theme", "indigo")
+    settings = data.get("settings") or {}
+    accent = (settings.get("accentColor") or "").strip() or (
+        "#007aff" if theme == "iphone" else
+        "#3b82f6" if theme == "dark" else
+        "#f472b6" if theme == "cyberpunk" else
+        "#34d399" if theme == "emerald" else
+        "#fbbf24" if theme == "amber" else
+        "#38bdf8" if theme == "transparent" else
+        "#7c6cf6"
+    )
+    light_mode = (theme == "iphone")
+
+    icon_data_uri = ""
+    if os.path.isfile(APP_ICON_PNG):
+        try:
+            with open(APP_ICON_PNG, "rb") as f:
+                icon_data_uri = "data:image/png;base64," + base64.b64encode(f.read()).decode("ascii")
+        except Exception:
+            pass
+
+    sess_counts = {}
+    latest_ts = {}
+    for s in sessions:
+        gid = s.get("gameId")
+        if not gid:
+            continue
+        sess_counts[gid] = sess_counts.get(gid, 0) + 1
+        ts_str = s.get("endTime") or s.get("startTime") or ""
+        if ts_str > latest_ts.get(gid, ""):
+            latest_ts[gid] = ts_str
+
+    total_sec = sum(int(g.get("totalSeconds") or 0) for g in games)
+    total_sessions = len(sessions)
+    avg_sess = int(total_sec / total_sessions) if total_sessions else 0
+    total_ach = sum(len(g.get("achievements") or []) for g in games)
+    unlocked_ach = sum(sum(1 for a in (g.get("achievements") or []) if a.get("unlocked")) for g in games)
+
+    enriched = []
+    genre_totals = {}
+    for g in games:
+        sec = int(g.get("totalSeconds") or 0)
+        sc = sess_counts.get(g.get("id"), 0)
+        lp = latest_ts.get(g.get("id")) or g.get("lastPlayed") or ""
+        img = _safe_share_img(g.get("logoUrl")) or _safe_share_img(g.get("iconUrl"))
+        banner = _safe_share_img(g.get("bannerUrl")) or img
+        enriched.append({
+            "id": g.get("id", ""),
+            "title": g.get("title", "Unknown Game"),
+            "genre": g.get("genre", "") or "PC Game",
+            "seconds": sec,
+            "sessions": sc,
+            "lastPlayed": lp[:10] if lp else "Unplayed",
+            "img": img,
+            "banner": banner,
+            "achTotal": len(g.get("achievements") or []),
+            "achDone": sum(1 for a in (g.get("achievements") or []) if a.get("unlocked")),
+        })
+        for gn in [x.strip() for x in (g.get("genre") or "").split(",") if x.strip()]:
+            genre_totals[gn] = genre_totals.get(gn, 0) + max(sec, 1)
+
+    enriched.sort(key=lambda x: (x["seconds"], x["sessions"]), reverse=True)
+    top_game = enriched[0] if enriched and enriched[0]["seconds"] > 0 else (enriched[0] if enriched else None)
+    top_genres = sorted(genre_totals.items(), key=lambda kv: kv[1], reverse=True)[:5]
+    max_genre_val = max((v for _, v in top_genres), default=1)
+
+    # Weekly bar data (last 7 UTC/local calendar dates)
+    from datetime import timedelta
+    today_d = datetime.now().date()
+    days = []
+    for offset in range(6, -1, -1):
+        d_obj = today_d - timedelta(days=offset)
+        d_iso = d_obj.isoformat()
+        day_sec = 0
+        for s in sessions:
+            st = (s.get("startTime") or "")[:10]
+            if st == d_iso:
+                day_sec += int(s.get("durationSeconds") or 0)
+        days.append((d_obj.strftime("%a"), day_sec))
+    max_day = max((x[1] for x in days), default=1) or 1
+
+    game_lookup = {g["id"]: g["title"] for g in enriched}
+    generated_at = datetime.now().strftime("%b %d, %Y at %H:%M")
+
+    # Build HTML fragments safely with html.escape
+    e = html.escape
+    top_hero_html = ""
+    if top_game:
+        bg_style = f"background-image:url('{e(top_game['banner'])}');" if top_game["banner"] else ""
+        top_hero_html = f"""
+        <section class="hero-card">
+          <div class="hero-bg" style="{bg_style}"></div>
+          <div class="hero-grad"></div>
+          <div class="hero-inner">
+            <span class="pill">#1 MOST PLAYED</span>
+            <h2>{e(top_game['title'])}</h2>
+            <p class="hero-meta">{e(top_game['genre'])} &bull; <strong>{_fmt_human_py(top_game['seconds'])}</strong> played &bull; {top_game['sessions']} session(s)</p>
+          </div>
+        </section>"""
+
+    week_bars_html = "".join(
+        f"""<div class="bar-col">
+          <div class="bar-val">{_fmt_human_py(sec) if sec > 0 else ''}</div>
+          <div class="bar" style="height:{max(8, round((sec / max_day) * 100)) if sec > 0 else 6}%"></div>
+          <div class="bar-lbl">{e(lbl)}</div>
+        </div>"""
+        for lbl, sec in days
+    )
+
+    genres_html = "".join(
+        f"""<div class="genre-row">
+          <div class="genre-top"><span>{e(gn)}</span><span>{round((val / sum(v for _, v in top_genres)) * 100)}%</span></div>
+          <div class="genre-track"><div class="genre-fill" style="width:{max(6, round((val / max_genre_val) * 100))}%"></div></div>
+        </div>"""
+        for gn, val in top_genres
+    ) if top_genres else '<p class="muted">Play or categorize games to see your top genres.</p>'
+
+    cards_html = "".join(
+        f"""<div class="g-card">
+          {f'<img class="g-cover" src="{e(g["img"])}" alt="{e(g["title"])}" />' if g["img"] else f'<div class="g-cover fallback">{e(g["title"][:2].upper())}</div>'}
+          <div class="g-body">
+            <div class="g-title" title="{e(g['title'])}">{e(g['title'])}</div>
+            <div class="g-sub">{e(g['genre'])}</div>
+            <div class="g-foot">
+              <span class="time-pill">{_fmt_human_py(g['seconds'])}</span>
+              <span class="muted-sm">{g['sessions']} sess{f" &bull; {g['achDone']}/{g['achTotal']} ach" if g['achTotal'] else ""}</span>
+            </div>
+          </div>
+        </div>"""
+        for g in enriched[:24]
+    ) if enriched else '<p class="muted">No games recorded yet.</p>'
+
+    recent_html = "".join(
+        f"""<div class="sess-row">
+          <div>
+            <strong>{e(game_lookup.get(s.get('gameId', ''), 'Game'))}</strong>
+            <span class="muted-sm">{e((s.get('startTime') or '')[:16].replace('T', ' '))}</span>
+          </div>
+          <span class="sess-dur">+{_fmt_hms_py(s.get('durationSeconds', 0))}</span>
+        </div>"""
+        for s in sessions[:10]
+    ) if sessions else '<p class="muted">No completed sessions yet.</p>'
+
+    bg_css = "#dce2ed" if light_mode else "#090b14"
+    card_css = "rgba(255,255,255,0.78)" if light_mode else "rgba(22, 24, 40, 0.72)"
+    border_css = "rgba(15,23,42,0.12)" if light_mode else "rgba(255,255,255,0.11)"
+    text_css = "#0f172a" if light_mode else "#f8fafc"
+    muted_css = "#475569" if light_mode else "#94a3b8"
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ChronoPlay Gaming Stats</title>
+{f'<link rel="icon" type="image/png" href="{icon_data_uri}" />' if icon_data_uri else ''}
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    font-family: "SF Pro Display", "Segoe UI Variable Text", -apple-system, BlinkMacSystemFont, sans-serif;
+    background: radial-gradient(circle at 15% 10%, {accent}28 0%, {bg_css} 60%);
+    background-color: {bg_css}; color: {text_css}; min-height: 100vh; padding: 32px 20px;
+  }}
+  .wrap {{ max-width: 1040px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }}
+  .head {{
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 14px;
+    padding: 18px 22px; border-radius: 18px; background: {card_css}; border: 1px solid {border_css};
+    backdrop-filter: blur(18px);
+  }}
+  .brand {{ display: flex; align-items: center; gap: 12px; }}
+  .brand img {{ width: 40px; height: 40px; border-radius: 11px; }}
+  .brand h1 {{ font-size: 20px; letter-spacing: -0.02em; }}
+  .brand p {{ font-size: 12px; color: {muted_css}; margin-top: 2px; }}
+  .badge-date {{ font-size: 12px; color: {muted_css}; padding: 6px 12px; border-radius: 999px; border: 1px solid {border_css}; }}
+  .kpis {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }}
+  .kpi {{
+    padding: 16px 18px; border-radius: 16px; background: {card_css}; border: 1px solid {border_css};
+  }}
+  .kpi-l {{ font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: {muted_css}; font-weight: 600; }}
+  .kpi-v {{ font-size: 24px; font-weight: 700; margin-top: 4px; color: {accent}; }}
+  .hero-card {{
+    position: relative; border-radius: 20px; overflow: hidden; min-height: 210px;
+    border: 1px solid {border_css}; display: flex; align-items: flex-end; padding: 24px;
+    background: linear-gradient(135deg, #1b1934, #0f172a);
+  }}
+  .hero-bg {{ position: absolute; inset: 0; background-size: cover; background-position: center 22%; opacity: 0.85; }}
+  .hero-grad {{ position: absolute; inset: 0; background: linear-gradient(180deg, rgba(8,10,20,0.08), rgba(8,10,20,0.88)); }}
+  .hero-inner {{ position: relative; z-index: 2; color: #fff; }}
+  .hero-inner h2 {{ font-size: 26px; margin-top: 8px; letter-spacing: -0.02em; }}
+  .hero-meta {{ font-size: 13.5px; color: #cbd5e1; margin-top: 4px; }}
+  .pill {{
+    display: inline-block; font-size: 10.5px; font-weight: 700; letter-spacing: 0.06em;
+    padding: 4px 10px; border-radius: 999px; background: {accent}; color: #fff;
+  }}
+  .two-col {{ display: grid; grid-template-columns: 1.15fr 1fr; gap: 14px; }}
+  @media (max-width: 760px) {{ .two-col {{ grid-template-columns: 1fr; }} }}
+  .panel {{
+    padding: 18px; border-radius: 16px; background: {card_css}; border: 1px solid {border_css};
+    display: flex; flex-direction: column; gap: 12px;
+  }}
+  .panel h3 {{ font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em; color: {muted_css}; }}
+  .chart {{ display: flex; align-items: flex-end; gap: 10px; height: 130px; padding-top: 12px; }}
+  .bar-col {{ flex: 1; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 5px; }}
+  .bar {{ width: 100%; max-width: 34px; border-radius: 7px 7px 3px 3px; background: linear-gradient(180deg, {accent}, #a855f7); min-height: 6px; }}
+  .bar-val {{ font-size: 10px; color: {muted_css}; }}
+  .bar-lbl {{ font-size: 11px; color: {muted_css}; font-weight: 600; }}
+  .genre-row {{ display: flex; flex-direction: column; gap: 5px; }}
+  .genre-top {{ display: flex; justify-content: space-between; font-size: 12.5px; font-weight: 600; }}
+  .genre-track {{ height: 7px; border-radius: 999px; background: rgba(148,163,184,0.2); overflow: hidden; }}
+  .genre-fill {{ height: 100%; border-radius: 999px; background: {accent}; }}
+  .grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }}
+  .g-card {{
+    border-radius: 14px; overflow: hidden; background: {card_css}; border: 1px solid {border_css};
+    display: flex; flex-direction: column;
+  }}
+  .g-cover {{ width: 100%; aspect-ratio: 16 / 9; object-fit: cover; display: block; }}
+  .g-cover.fallback {{
+    display: grid; place-items: center; font-size: 26px; font-weight: 800; color: #fff;
+    background: linear-gradient(135deg, {accent}, #1e293b);
+  }}
+  .g-body {{ padding: 11px 13px; display: flex; flex-direction: column; gap: 5px; }}
+  .g-title {{ font-size: 14px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+  .g-sub {{ font-size: 11.5px; color: {muted_css}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+  .g-foot {{ display: flex; justify-content: space-between; align-items: center; margin-top: 4px; }}
+  .time-pill {{ font-size: 11.5px; font-weight: 700; color: {accent}; }}
+  .sess-row {{
+    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    padding: 8px 11px; border-radius: 10px; border: 1px solid {border_css}; font-size: 12.5px;
+  }}
+  .sess-row div {{ display: flex; flex-direction: column; gap: 2px; min-width: 0; }}
+  .sess-dur {{ font-family: ui-monospace, monospace; font-weight: 700; color: #10b981; font-size: 12px; flex-shrink: 0; }}
+  .muted {{ font-size: 12.5px; color: {muted_css}; }}
+  .muted-sm {{ font-size: 11px; color: {muted_css}; }}
+  footer {{ text-align: center; font-size: 11.5px; color: {muted_css}; padding: 10px 0 4px; }}
+  footer a {{ color: {accent}; text-decoration: none; font-weight: 600; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="head">
+    <div class="brand">
+      {f'<img src="{icon_data_uri}" alt="ChronoPlay" />' if icon_data_uri else ''}
+      <div>
+        <h1>ChronoPlay Gaming Stats</h1>
+        <p>Portable PC Playtime &amp; Library Snapshot</p>
+      </div>
+    </div>
+    <span class="badge-date">Exported {e(generated_at)}</span>
+  </header>
+
+  <section class="kpis">
+    <div class="kpi"><div class="kpi-l">Total Playtime</div><div class="kpi-v">{round(total_sec / 3600, 1)}h</div></div>
+    <div class="kpi"><div class="kpi-l">Games Owned</div><div class="kpi-v">{len(games)}</div></div>
+    <div class="kpi"><div class="kpi-l">Sessions Logged</div><div class="kpi-v">{total_sessions}</div></div>
+    <div class="kpi"><div class="kpi-l">Avg Session</div><div class="kpi-v">{_fmt_human_py(avg_sess) if avg_sess else '0m'}</div></div>
+    <div class="kpi"><div class="kpi-l">Achievements</div><div class="kpi-v">{unlocked_ach}/{total_ach}</div></div>
+  </section>
+
+  {top_hero_html}
+
+  <div class="two-col">
+    <section class="panel">
+      <h3>Weekly Activity (Last 7 Days)</h3>
+      <div class="chart">{week_bars_html}</div>
+    </section>
+    <section class="panel">
+      <h3>Top Genres</h3>
+      {genres_html}
+    </section>
+  </div>
+
+  <section class="panel">
+    <h3>Library Showcase ({len(enriched)} Games)</h3>
+    <div class="grid">{cards_html}</div>
+  </section>
+
+  <section class="panel">
+    <h3>Recent Sessions</h3>
+    {recent_html}
+  </section>
+
+  <footer>
+    Generated with <a href="https://github.com/KingPlutoRequiem" target="_blank" rel="noopener">ChronoPlay PC</a> &bull; Made by KingPlutoRequiem
+  </footer>
+</div>
+</body>
+</html>"""
+
 class RequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
@@ -4643,6 +5699,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                         idx = ql.index(gid)
                         nxt = idx + direction
                         if 0 <= nxt < len(ql):
+                            push_undo("Reorder Quick Launch", data)
                             ql[idx], ql[nxt] = ql[nxt], ql[idx]
                 data["quickLaunch"] = ql
                 save_data(data)
@@ -4652,8 +5709,11 @@ class RequestHandler(BaseHTTPRequestHandler):
             action = body.get("action", "")
             game_ids = set(body.get("gameIds") or [])
             category = (body.get("category") or "").strip()
+            bulk_genre = body.get("genre")
+            bulk_args = body.get("launchArgs")
             with state_lock:
                 data = load_data()
+                push_undo(f"Bulk {action}", data)
                 ql = data.setdefault("quickLaunch", [])
                 if action == "pin":
                     for gid in body.get("gameIds") or []:
@@ -4667,6 +5727,19 @@ class RequestHandler(BaseHTTPRequestHandler):
                     for g in data["games"]:
                         if g["id"] in game_ids and category not in g.setdefault("collections", []):
                             g["collections"].append(category)
+                elif action == "move-category" and category:
+                    if category not in data["collections"]:
+                        data["collections"].append(category)
+                    for g in data["games"]:
+                        if g["id"] in game_ids:
+                            g["collections"] = [category]
+                elif action == "bulk-edit":
+                    for g in data["games"]:
+                        if g["id"] in game_ids:
+                            if bulk_genre is not None and str(bulk_genre).strip():
+                                g["genre"] = str(bulk_genre).strip()
+                            if bulk_args is not None:
+                                g["launchArgs"] = str(bulk_args).strip()
                 elif action == "remove":
                     for gid in list(game_ids):
                         _remove_game_by_id(data, gid)
@@ -4713,6 +5786,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             update_notes = bool(body.get("updateNotes", True))
             with state_lock:
                 data = load_data()
+                if (data.get("settings") or {}).get("offlineMode"):
+                    self._send_json({"ok": False, "offline": True, "error": "Offline Mode is enabled in Settings."})
+                    return
                 g = next((x for x in data["games"] if x["id"] == game_id), None)
                 if not g:
                     self._send_json({"ok": False, "error": "Game not found"})
@@ -4734,6 +5810,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                         changed = True
                 if update_notes and info["notes"]:
                     g["notes"] = info["notes"]
+                    g.setdefault("noteTabs", {})["general"] = info["notes"]
                     changed = True
                 if changed:
                     save_data(data)
@@ -4742,6 +5819,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         elif self.path == "/api/clear-sessions":
             with state_lock:
                 data = load_data()
+                push_undo("Clear session history", data)
                 data["sessions"] = []
                 for g in data["games"]:
                     g["totalSeconds"] = 0
@@ -4752,6 +5830,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         elif self.path == "/api/reset-data":
             with state_lock:
                 data = load_data()
+                push_undo("Reset library", data)
                 data["games"] = []
                 data["sessions"] = []
                 data["quickLaunch"] = []
@@ -4775,8 +5854,17 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if not g:
                     self._send_json({"ok": False, "error": "Game not found"})
                     return
+                push_undo(f"Update {g.get('title', 'game')}", data)
                 if "notes" in body:
                     g["notes"] = str(body.get("notes") or "")
+                    g.setdefault("noteTabs", {})["general"] = g["notes"]
+                if "noteTabs" in body and isinstance(body.get("noteTabs"), dict):
+                    nt = g.setdefault("noteTabs", {})
+                    for k in ("general", "builds", "tips", "story"):
+                        if k in body["noteTabs"]:
+                            nt[k] = str(body["noteTabs"][k] or "")
+                    if "general" in body["noteTabs"]:
+                        g["notes"] = nt["general"]
                 if "achievements" in body and isinstance(body.get("achievements"), list):
                     g["achievements"] = body["achievements"]
                 if "launchArgs" in body:
@@ -5045,6 +6133,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     exe += ".exe"
                 with state_lock:
                     data = load_data()
+                    push_undo(f"Edit {title}" if game_id else f"Add {title}", data)
                     old_exe = ""
                     if game_id:
                         existing = next((x for x in data["games"] if x["id"] == game_id), None)
@@ -5075,8 +6164,10 @@ class RequestHandler(BaseHTTPRequestHandler):
             game_id = body.get("gameId", "").strip()
             with state_lock:
                 data = load_data()
+                push_undo("Remove game", data)
                 target = _remove_game_by_id(data, game_id)
                 if not target:
+                    _undo_stack.pop()
                     self._send_json({"ok": False, "error": "Game not found"})
                     return
                 save_data(data)
@@ -5129,22 +6220,167 @@ class RequestHandler(BaseHTTPRequestHandler):
         elif self.path == "/api/vault-sync":
             game_id = body.get("gameId", "")
             action = body.get("action", "backup")
+            backup_id = body.get("backupId", "")
+            label = body.get("label", "")
             with state_lock:
                 data = load_data()
                 g = next((x for x in data["games"] if x["id"] == game_id), None)
                 if not g:
                     self._send_json({"ok": False, "message": "Game not found"})
                     return
-                ok, msg = backup_game_configs(g) if action == "backup" else restore_game_configs(g)
+                if action == "backup":
+                    ok, msg = backup_game_configs(g, label=label)
+                elif action == "delete-backup":
+                    ok, msg = delete_game_backup(g, backup_id)
+                else:
+                    ok, msg = restore_game_configs(g, backup_id=backup_id)
                 save_data(data)
             self._send_json({"ok": ok, "message": msg})
+
+        elif self.path == "/api/undo":
+            with state_lock:
+                if not _undo_stack:
+                    self._send_json({"ok": False, "error": "Nothing to undo"})
+                    return
+                snap = _undo_stack.pop()
+                save_data(snap["data"])
+                GAME_EXECUTABLES.clear()
+                GAME_EXECUTABLES.update(snap["exes"])
+                save_executables(GAME_EXECUTABLES)
+            self._send_json({"ok": True, "label": snap["label"]})
+
+        elif self.path == "/api/find-duplicates":
+            with state_lock:
+                data = load_data()
+                games = data.get("games") or []
+                buckets = {}
+                for g in games:
+                    key = _norm_title(g.get("title", "")) or _norm_path(g.get("launchPath", "")) or (g.get("exeName") or "").lower()
+                    if not key:
+                        continue
+                    buckets.setdefault(key, []).append({
+                        "id": g["id"],
+                        "title": g.get("title", ""),
+                        "exeName": g.get("exeName", ""),
+                        "launchPath": g.get("launchPath", ""),
+                        "totalSeconds": g.get("totalSeconds", 0),
+                    })
+                groups = [v for v in buckets.values() if len(v) > 1]
+            self._send_json({"ok": True, "groups": groups})
+
+        elif self.path == "/api/merge-duplicates":
+            keep_id = (body.get("keepId") or "").strip()
+            merge_ids = [x for x in (body.get("mergeIds") or []) if x and x != keep_id]
+            with state_lock:
+                data = load_data()
+                keep = next((g for g in data["games"] if g["id"] == keep_id), None)
+                if not keep or not merge_ids:
+                    self._send_json({"ok": False, "error": "Invalid merge selection"})
+                    return
+                push_undo(f"Merge duplicates into {keep.get('title')}", data)
+                for mid in merge_ids:
+                    dup = next((g for g in data["games"] if g["id"] == mid), None)
+                    if not dup:
+                        continue
+                    keep["totalSeconds"] = int(keep.get("totalSeconds") or 0) + int(dup.get("totalSeconds") or 0)
+                    for c in dup.get("collections") or []:
+                        if c not in keep.setdefault("collections", []):
+                            keep["collections"].append(c)
+                    for p_cfg in dup.get("configPaths") or []:
+                        if p_cfg not in keep.setdefault("configPaths", []):
+                            keep["configPaths"].append(p_cfg)
+                    for mod in dup.get("modLinks") or []:
+                        if mod not in keep.setdefault("modLinks", []):
+                            keep["modLinks"].append(mod)
+                    if not keep.get("notes") and dup.get("notes"):
+                        keep["notes"] = dup["notes"]
+                    for s in data.get("sessions") or []:
+                        if s.get("gameId") == mid:
+                            s["gameId"] = keep_id
+                    _remove_game_by_id(data, mid)
+                save_data(data)
+            self._send_json({"ok": True})
+
+        elif self.path == "/api/mod-pick":
+            kind = body.get("kind", "exe")
+            picked = ""
+            if main_window:
+                mode = webview.FOLDER_DIALOG if kind == "folder" else webview.OPEN_DIALOG
+                ft = None if kind == "folder" else ("Executables & Batch (*.exe;*.bat;*.cmd)", "All Files (*.*)")
+                kwargs = {"allow_multiple": False}
+                if ft:
+                    kwargs["file_types"] = ft
+                res = main_window.create_file_dialog(mode, **kwargs)
+                if res and len(res) > 0:
+                    picked = res[0]
+            if picked:
+                name = os.path.splitext(os.path.basename(picked.rstrip("\\/")))[0] or "Mods"
+                self._send_json({"ok": True, "path": picked, "suggestedName": name})
+            else:
+                self._send_json({"ok": False})
+
+        elif self.path == "/api/mod-save":
+            game_id = (body.get("gameId") or "").strip()
+            action = body.get("action", "add")
+            with state_lock:
+                data = load_data()
+                g = next((x for x in data["games"] if x["id"] == game_id), None)
+                if not g:
+                    self._send_json({"ok": False, "error": "Game not found"})
+                    return
+                mods = g.setdefault("modLinks", [])
+                push_undo(f"Edit mod links ({g.get('title')})", data)
+                if action == "add":
+                    mods.append({
+                        "id": f"mod_{uuid.uuid4().hex[:8]}",
+                        "name": (body.get("name") or "Mod Shortcut").strip(),
+                        "path": (body.get("path") or "").strip(),
+                        "args": (body.get("args") or "").strip(),
+                        "kind": (body.get("kind") or "exe").strip(),
+                    })
+                elif action == "delete":
+                    mid = (body.get("modId") or "").strip()
+                    g["modLinks"] = [m for m in mods if m.get("id") != mid]
+                save_data(data)
+            self._send_json({"ok": True})
+
+        elif self.path == "/api/mod-launch":
+            game_id = (body.get("gameId") or "").strip()
+            mod_id = (body.get("modId") or "").strip()
+            with state_lock:
+                data = load_data()
+                g = next((x for x in data["games"] if x["id"] == game_id), None)
+                mod = next((m for m in (g.get("modLinks") or []) if m.get("id") == mod_id), None) if g else None
+            if not mod:
+                self._send_json({"ok": False, "error": "Mod shortcut not found"})
+                return
+            target = (mod.get("path") or "").strip()
+            kind = mod.get("kind", "exe")
+            try:
+                if kind == "url" or target.startswith(("http://", "https://", "nxm://")):
+                    webbrowser.open(target)
+                    self._send_json({"ok": True})
+                elif kind == "folder" or os.path.isdir(target):
+                    os.startfile(target)
+                    self._send_json({"ok": True})
+                else:
+                    ok, msg = launch_game_target(target, mod.get("args", ""))
+                    self._send_json({"ok": ok, "error": msg})
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)})
 
         elif self.path == "/api/export":
             fmt = body.get("format", "json")
             save_path = ""
             if main_window:
-                default_name = f"chronoplay_export_{datetime.now().strftime('%Y%m%d')}.{fmt}"
-                ft = ("JSON Files (*.json)",) if fmt == "json" else ("CSV Spreadsheet (*.csv)",)
+                prefix = "chronoplay_stats" if fmt == "html" else "chronoplay_export"
+                default_name = f"{prefix}_{datetime.now().strftime('%Y%m%d')}.{fmt}"
+                if fmt == "json":
+                    ft = ("JSON Files (*.json)",)
+                elif fmt == "html":
+                    ft = ("Shareable Web Page (*.html)",)
+                else:
+                    ft = ("CSV Spreadsheet (*.csv)",)
                 res = main_window.create_file_dialog(webview.SAVE_DIALOG, save_filename=default_name, file_types=ft)
                 if res:
                     save_path = res[0] if isinstance(res, (list, tuple)) else res
@@ -5154,6 +6390,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if fmt == "json":
                     with open(save_path, "w", encoding="utf-8") as f:
                         json.dump(data, f, indent=2)
+                elif fmt == "html":
+                    html_report = generate_shareable_stats_html(data)
+                    with open(save_path, "w", encoding="utf-8") as f:
+                        f.write(html_report)
                 else:
                     game_lookup = {g["id"]: g["title"] for g in data["games"]}
                     with open(save_path, "w", newline="", encoding="utf-8") as f:

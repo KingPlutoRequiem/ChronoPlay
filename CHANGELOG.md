@@ -2,7 +2,26 @@
 
 All notable changes to **ChronoPlay PC** are documented in this file.
 
-## [v2.5.1] — 2026-11-30 (Performance & Low-GPU Update)
+## [v2.6.0] — 2026-11-30 (Feature Pack & Shareable Stats Update)
+
+### New Features
+- **Random Game Picker (`🎲`):** Pick a random playable game from your current view or selected collection.
+- **Gaming Timeline View:** New dedicated **Gaming Timeline** page showing per-game total playtime and chronological session logs across **Past 7 Days**, **Past 30 Days**, **Past Months**, and **All Time**.
+- **Duplicate Detection & Merger:** Improved normalized title/path matching plus a **Find Duplicates** merger (`Settings → Library`) that combines playtime, sessions, mods, and notes cleanly.
+- **Broken Shortcut Alert:** Highlights missing executables directly in the library header and Settings with one-click filtering.
+- **Enhanced Multi-Select (`☑`):** Added toolbar Multi-Select toggle plus **Move Category** and **Edit Genre/Args** bulk actions alongside `+ Category`, `+ Quick Launch`, and `Remove Selected`.
+- **Offline-First Mode:** Explicit **Offline Mode** toggle in `Settings → Library` to guarantee zero outbound requests when desired.
+- **Undo Actions (`Ctrl+Z`):** Reversible 15-step undo stack with inline toast **Undo** buttons for removals, edits, bulk actions, merges, reordering, and clears.
+- **Save & Config Backup Manager:** Enhanced Config Vault with labeled snapshots, timestamped **Backup History**, per-snapshot restore/delete, and save folder linking.
+- **Optional Live Performance Dashboard:** Right-panel **CPU**, **GPU** (via direct `nvml.dll`), and **RAM** telemetry toggle in `Settings → Tracking`.
+- **Mod Shortcuts & Folders:** Link mod managers (`.exe` + arguments), mod folders, or Nexus/web links directly inside each game's Details view.
+- **4-Tab Personal Notes:** Organize each game's notes into **General / Overview**, **Builds**, **Tips & Reminders**, and **Story Notes**.
+- **System Tray & Windows Startup Settings:** Dedicated `Settings → General` options to minimize/close cleanly to the Windows system tray and auto-launch ChronoPlay with Windows (`HKCU\...\Run`).
+- **Shareable HTML Stats Card:** Export a standalone, privacy-safe frosted-glass HTML stats report (`Settings → Data → Export HTML` or `Statistics → Share HTML`) featuring your KPI totals, #1 Most Played hero card, 7-day activity chart, top genres breakdown, library showcase, and recent sessions—ready to send to friends without leaking local drive paths.
+
+---
+
+## [v2.5.1] — 2026-11-30 (Performance & FPS Update)
 
 ### Performance & FPS Improvements
 - **Eliminated Heavy GPU Blur Animations:** Replaced the continuously animated `filter: blur(100px)` background orbs with static radial gradients and stopped the infinite `softShine` sidebar animation to prevent background GPU frame drops.

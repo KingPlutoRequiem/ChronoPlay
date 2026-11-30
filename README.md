@@ -14,7 +14,7 @@
 
 ## Overview
 
-**ChronoPlay PC (v2.5.1)** brings your entire PC game library—Steam, Epic Games, GOG, Xbox, and standalone DRM-free folders—into a single sleek desktop launcher without bloat, logins, or background DRM overhead. Everything is stored portably alongside the app in JSON and local folders.
+**ChronoPlay PC (v2.6.0)** brings your entire PC game library—Steam, Epic Games, GOG, Xbox, and standalone DRM-free folders—into a single sleek desktop launcher without bloat, logins, or background DRM overhead. Everything is stored portably alongside the app in JSON and local folders.
 
 ## Key Features
 
@@ -38,27 +38,29 @@
   - `library_hero.jpg` (or screenshot/background fallback) for wide Game Details hero banners
   - `library_600x900_2x.jpg` portrait posters for Game Details
 - **Online Game Notes Scanner (Steam Store + PCGamingWiki):** Automatically or on-demand (`🌐 Scan Online`) fetches game overview, developer/publisher, release date, controller/DirectX info, config file paths, and save game locations into each game's **Game Notes**.
-- **Search, Filter, Sort & Custom Categories:** Live search (`Ctrl+F`), status/genre filters, sorting (`Recently Played`, `Name A→Z`, `Genre`, `Most Played`, `Most Sessions`), custom categories, bookmarks/Favorites, and inline **+ Quick Add**.
+- **Search, Filter, Sort & Custom Categories:** Live search (`Ctrl+F`), **Random Game** picker (`🎲`), broken shortcut detection badge, duplicate game merger, status/genre filters, sorting (`Recently Played`, `Name A→Z`, `Genre`, `Most Played`, `Most Sessions`), custom categories, Favorites, inline **+ Quick Add**, and **Multi-Select** bulk move/edit/pin/remove (`Ctrl+A` / toolbar toggle).
 
-### Dedicated Game Details & Config Vault
-- **Game Details Page:** Single-click any game to open its hero header, total playtime, session count, last played, executable path + **Open Folder**, per-game **Launch Arguments**, **Game Notes** (`Save Notes` & `Scan Online`), **Personal Achievements** checklist, and **Game Session History**.
-- **Config Vault:** Link `.ini`, `.cfg`, keybind files, or save/profile folders per game and create/restore portable snapshots inside `config_vault/`.
+### Dedicated Game Details, Mod Shortcuts & Save Backup Manager
+- **Game Details Page:** Single-click any game to open its hero header, total playtime, session count, last played, executable path + **Open Folder**, per-game **Launch Arguments**, tabbed **Personal Game Notes** (**General / Overview**, **Builds**, **Tips & Reminders**, **Story Notes** + `Save Notes` & `Scan Online`), **Mod Shortcuts & Folders** (link mod managers `.exe`, mod folders, or Nexus/URL links), **Personal Achievements** checklist, and **Game Session History**.
+- **Save & Config Backup Manager:** Link save-game folders or `.ini`/`.cfg` presets per game, create labeled timestamped snapshots, view **Backup History**, and restore or delete any snapshot cleanly inside `config_vault/`.
 
-### Launching, Tracking & Quick Launch
+### Launching, Tracking, Gaming Timeline & Undo
 - **Dedicated Quick Launch:** Right-click any game → **Add to Quick Launch** (independent of Favorites), reorder via drag-and-drop or `↑`/`↓` hover arrows, hover `▶` play button, and `Alt+1`–`Alt+9` global shortcuts inside the app.
-- **Live Playtime Tracker:** Monitors running game processes automatically, with optional **Alt-Tab Auto-Pause** (pauses timing when the game window loses focus) and configurable minimum session duration (`5s`–`60s`).
-- **Right-Click Context Menu & Bulk Selection:** Right-click any card/row for `Play`, `Open game folder`, `Edit game`, `Add/Remove Quick Launch`, `View play history`, or `Remove from library`. Press `Ctrl+A` (or `Ctrl+Click`) to bulk-pin, categorize, or remove games.
+- **Gaming Timeline:** Dedicated sidebar tab showing playtime totals per game and chronological session logs across **Past 7 Days**, **Past 30 Days**, **Past Months**, and **All Time**.
+- **Undo Actions (`Ctrl+Z`):** Undo accidental removals, edits, Quick Launch rearrangements, merges, or clears right from the toast notification or sidebar.
+- **Live Playtime Tracker & Performance Dashboard:** Monitors running game processes automatically with optional **Alt-Tab Auto-Pause**, configurable minimum session duration (`5s`–`60s`), and an optional **Live Hardware Monitor** (**CPU**, **GPU**, **RAM**) in the right panel.
+- **Right-Click Context Menu & Bulk Selection:** Right-click any card/row for `Play`, `Open game folder`, `Edit game`, `Add/Remove Quick Launch`, `View play history`, or `Remove from library`. Press `Ctrl+A` (or toggle Multi-Select) to move categories, bulk-edit genre/args, pin, or remove games.
 - **Drag & Drop `.exe`:** Drop any `.exe` onto the ChronoPlay window to add it directly.
-- **Always-Visible Right Activity Panel:** Shows **Currently Playing** (with live `HH:MM:SS` timer & pause state), **Statistics** (`Total`, `Owned`, `Today`), **Most Played**, **Weekly Activity** bar chart, and **Recent Activity** logs.
+- **Always-Visible Right Activity Panel:** Shows **Currently Playing** (with live `HH:MM:SS` timer & pause state), **Statistics** (`Total`, `Owned`, `Today`, plus **Share HTML**), optional **Live Hardware** (`CPU`/`GPU`/`RAM`), **Most Played**, **Weekly Activity** bar chart, and **Recent Activity** logs.
 
 ### Full 7-Tab Settings Page
 - **Appearance:** Theme selector, custom accent swatches/color picker, custom background & blur/dim sliders, card size & card style (`Rounded Glass`, `Sharp Minimal`, `Neon Border`), discovery shelves toggle.
-- **Library:** Default view & sort, metadata/notes auto-fetch toggle & **Fetch Missing** batch updater, scan folder manager.
-- **Tracking:** Playtime tracking toggle, Alt-Tab auto-pause toggle, minimum session threshold, clear session history.
+- **Library:** Default view & sort, **Offline Mode (Offline-First)** toggle, duplicate & broken shortcut checks, metadata/notes auto-fetch toggle & **Fetch Missing** batch updater, scan folder manager.
+- **Tracking:** Playtime tracking toggle, Alt-Tab auto-pause toggle, minimum session threshold, **Live Performance Dashboard (CPU / GPU / RAM)** toggle, clear session history.
 - **Launching:** Global default launch arguments, `Alt+1..9` shortcut toggle, executable manager.
 - **General:** Launch on Windows startup (`HKCU\...\Run`), minimize to Windows system tray, **Auto-Optimize While Gaming (Low GPU)**, **Auto-Hide Window When Game Launches**, confirm before removing games/data.
-- **Data:** JSON library backup, CSV session export, JSON restore (`Merge` / `Replace`), reset all data.
-- **About:** Version info (`v2.5.1`) and attribution link. See [CHANGELOG.md](CHANGELOG.md) for release history.
+- **Data:** Shareable single-file **HTML stats card** for friends, JSON library backup, CSV session export, JSON restore (`Merge` / `Replace`), reset all data.
+- **About:** Version info (`v2.6.0`) and attribution link. See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ---
 
@@ -68,6 +70,7 @@
 |---|---|
 | `Ctrl + F` | Focus search bar |
 | `Ctrl + A` | Select all visible games (when not typing in a field) |
+| `Ctrl + Z` | Undo last library/note/edit/remove action |
 | `Double-click` game | Launch game (or locate missing `.exe`) |
 | `Right-click` game | Open game context menu |
 | `Alt + 1` .. `Alt + 9` | Launch pinned Quick Launch games |
